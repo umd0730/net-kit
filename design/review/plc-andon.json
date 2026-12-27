@@ -1,0 +1,73 @@
+{
+  "reviewer": "Claude Code（claude-opus-5-6）",
+  "round": 1,
+  "own": "248dabc71d8ae72a",
+  "shared": "b29c9ab177e618b7",
+  "images": {
+    "明.png": "50d49eb862f2e6e4",
+    "暗.png": "72878c62ac5bd2b7",
+    "狭い.png": "a080454e4cd13b40"
+  },
+  "items": [
+    {
+      "name": "主役",
+      "verdict": "適合",
+      "evidence": "明.png",
+      "note": "12台が全面を使って並び、赤と黄の2区画が最初に目に入って、どこへ行くかが決まる"
+    },
+    {
+      "name": "直接操作",
+      "verdict": "対象外",
+      "evidence": "src/apps/plc/andon-page.tsx:9",
+      "note": "掲示して見るだけの画面で、設備の状態を変える操作を置いていない"
+    },
+    {
+      "name": "取り消し",
+      "verdict": "対象外",
+      "evidence": "src/apps/plc/andon-page.tsx:11",
+      "note": "値を編集する場所がなく、戻す対象がない。Esc は業務画面へ戻る"
+    },
+    {
+      "name": "連動",
+      "verdict": "適合",
+      "evidence": "src/apps/plc/andon-page.tsx:11",
+      "note": "呼び出しや対応の開始をほかの画面で行うと、同じ状態を読んでいるので、色と言葉と経過時間がこの画面でも変わる"
+    },
+    {
+      "name": "静けさ",
+      "verdict": "適合",
+      "evidence": "明.png",
+      "note": "設備名、状態の1語、分だけで、見出しも凡例も日時もない。正常の緑は暗く、数字もない"
+    },
+    {
+      "name": "色",
+      "verdict": "適合",
+      "evidence": "明.png",
+      "note": "全区画に状態の言葉があり、待っている停止は白い太枠、通信断は破線の枠なので、白黒でも区別できる"
+    },
+    {
+      "name": "安定",
+      "verdict": "適合",
+      "evidence": "src/apps/plc/andon-page.tsx:6",
+      "note": "区画の位置は工場の並びで固定され、状態が変わっても並べ替わらない。分の数字は右下に固定される"
+    },
+    {
+      "name": "実データ",
+      "verdict": "適合",
+      "evidence": "狭い.png",
+      "note": "960pxでも名前と3桁までの分が収まり、右上の操作は「プレス4」の字に重ならない。1000分を超えると時間に変わる"
+    },
+    {
+      "name": "キーボード",
+      "verdict": "適合",
+      "evidence": "design/ui/andon/andon.tsx:41",
+      "note": "キーを押すと全画面と閉じるが現れ、Tab で移れて、Esc で業務画面へ戻る"
+    },
+    {
+      "name": "ことば",
+      "verdict": "適合",
+      "evidence": "明.png",
+      "note": "「停止」「呼出」「段取り」だけで通じ、10%に縮めても、赤、黄、青の区画の位置がわかる"
+    }
+  ]
+}

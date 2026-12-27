@@ -1,0 +1,73 @@
+{
+  "reviewer": "Claude Code（claude-opus-5-6）",
+  "round": 2,
+  "own": "47c2235d23a043fd",
+  "shared": "18be989a723a22aa",
+  "images": {
+    "明.png": "442334fd0286a83e",
+    "暗.png": "79afde11028d222f",
+    "狭い.png": "876c756e98ec7f64"
+  },
+  "items": [
+    {
+      "name": "主役",
+      "verdict": "適合",
+      "evidence": "明.png",
+      "note": "前回の不適合は直った。最初の横線の上に「予算」と書かれ、実績の数字は棒の内側に入ったので、棒が予算に届いたかをすぐ読める"
+    },
+    {
+      "name": "直接操作",
+      "verdict": "適合",
+      "evidence": "src/apps/exec/results-page.tsx:128",
+      "note": "前回の2点は直った。行のどこを押しても部門に絞られる。状況の文は、見出しの「11月の状況」と同じ選んだ月に保存される"
+    },
+    {
+      "name": "取り消し",
+      "verdict": "適合",
+      "evidence": "src/apps/exec/results-page.tsx:28",
+      "note": "状況の文の変更は1件ずつ Ctrl+Z で戻り、入力中は Esc で元の文に戻る。画面を移っても履歴が残る"
+    },
+    {
+      "name": "連動",
+      "verdict": "適合",
+      "evidence": "src/apps/exec/results-page.tsx:121",
+      "note": "前回の不適合は直った。列名が「11月の状況」になり、指標や比較対象を変えても、差の説明だと誤解しない。月を選ぶと4つの指標、棒、部門の表が同時に変わる"
+    },
+    {
+      "name": "静けさ",
+      "verdict": "適合",
+      "evidence": "明.png",
+      "note": "指標の数字がグラフの切り替えを兼ね、縦の目盛りを置かず、色は95%を下回った値だけに付く"
+    },
+    {
+      "name": "色",
+      "verdict": "適合",
+      "evidence": "暗.png",
+      "note": "赤は予算を大きく下回った部門と指標、青は選んだ月だけ。符号付きの差と棒の向きがあるので、白黒でも読める"
+    },
+    {
+      "name": "安定",
+      "verdict": "適合",
+      "evidence": "src/apps/exec/results-page.tsx:86",
+      "note": "前回の不適合は直った。月に重ねている間は状況の列が選んだ月のまま変わらず、行の高さが動かない"
+    },
+    {
+      "name": "実データ",
+      "verdict": "適合",
+      "evidence": "狭い.png",
+      "note": "960pxでも棒の値と予算の線が重ならず、長い状況の文は折り返す。実績のない12月以降は予算の線だけになる"
+    },
+    {
+      "name": "キーボード",
+      "verdict": "適合",
+      "evidence": "design/ui/inline-edit.tsx:16",
+      "note": "前回の不適合は直った。Enter でも Esc でも元の文へフォーカスが戻る。月は ←→、期間は Shift+←→ で選べる"
+    },
+    {
+      "name": "ことば",
+      "verdict": "適合",
+      "evidence": "明.png",
+      "note": "受注高、営業利益、予算比、前年比と経営会議の語で、「実績」「予算」が図の線の真上に書かれている"
+    }
+  ]
+}

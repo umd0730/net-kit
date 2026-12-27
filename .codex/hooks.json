@@ -1,0 +1,18 @@
+{
+  "description": "作業を終える前に、画面の検査と審査の記録を確かめる。信頼状態は /hooks で確認する。",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$(git rev-parse --show-toplevel)/design/scripts/stop-gate.mjs\" codex",
+            "commandWindows": "for /f \"delims=\" %i in ('git rev-parse --show-toplevel') do node \"%i\\design\\scripts\\stop-gate.mjs\" codex",
+            "timeout": 600,
+            "statusMessage": "画面の検査と審査を確認しています"
+          }
+        ]
+      }
+    ]
+  }
+}

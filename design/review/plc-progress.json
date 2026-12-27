@@ -1,0 +1,73 @@
+{
+  "reviewer": "Claude Code（claude-opus-5-6）",
+  "round": 3,
+  "own": "ab073e98cabc0dcf",
+  "shared": "ba8403bb7c5c96a6",
+  "images": {
+    "明.png": "048d63a8d0aaf44f",
+    "暗.png": "a14c42b73e99b576",
+    "狭い.png": "02261497a0012405"
+  },
+  "items": [
+    {
+      "name": "主役",
+      "verdict": "適合",
+      "evidence": "明.png",
+      "note": "中央の「−13」がいちばん大きく、遅れの台数が最初に目に入る。実績と計画はその下に控えている"
+    },
+    {
+      "name": "直接操作",
+      "verdict": "対象外",
+      "evidence": "src/apps/plc/progress-page.tsx:15",
+      "note": "掲示して見るだけの画面で、利用者が変える値を置いていない"
+    },
+    {
+      "name": "取り消し",
+      "verdict": "対象外",
+      "evidence": "src/apps/plc/progress-page.tsx:30",
+      "note": "編集する操作がないので、戻す対象もない。Esc は稼働状況へ戻る"
+    },
+    {
+      "name": "連動",
+      "verdict": "適合",
+      "evidence": "src/apps/plc/progress-page.tsx:23",
+      "note": "前回の不適合は直った。実績は動いていた時間だけを足すので、停止しても減らず、運転に戻しても止まっていた分が一度に増えない。差、棒、背景の色も同じ値から決まる"
+    },
+    {
+      "name": "静けさ",
+      "verdict": "適合",
+      "evidence": "明.png",
+      "note": "設備名、差、実績、計画、棒1本だけで、説明の文も目盛りの字もない"
+    },
+    {
+      "name": "色",
+      "verdict": "適合",
+      "evidence": "src/apps/plc/progress-page.tsx:32",
+      "note": "運転以外では設備名の横に「停止」などの語が出て、背景の色だけに頼らない。遅れの黄は符号付きの数字でもわかる"
+    },
+    {
+      "name": "安定",
+      "verdict": "適合",
+      "evidence": "src/apps/plc/progress-page.tsx:33",
+      "note": "状態の語は設備名の右の空きに出て、差は中央、実績と計画は左右の端に置かれるので、状態が変わっても位置が動かない"
+    },
+    {
+      "name": "実データ",
+      "verdict": "適合",
+      "evidence": "狭い.png",
+      "note": "960pxでも4桁の実績と計画が重ならず、計画の縦線と実績の塗りの差が見える"
+    },
+    {
+      "name": "キーボード",
+      "verdict": "適合",
+      "evidence": "design/ui/andon/andon.tsx:41",
+      "note": "キーを押すと右上の全画面と閉じるが現れて Tab で移れ、Esc で業務画面へ戻れる"
+    },
+    {
+      "name": "ことば",
+      "verdict": "適合",
+      "evidence": "暗.png",
+      "note": "「実績」「計画」と差だけで、朝礼で声に出す言い方と同じである。縮めても黄の全面で遅れとわかる"
+    }
+  ]
+}

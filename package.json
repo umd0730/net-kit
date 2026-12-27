@@ -1,0 +1,45 @@
+{
+  "name": "business-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "predev": "node design/scripts/setup-hooks.mjs",
+    "dev": "vite",
+    "catalog": "vite --open /design/catalog/index.html",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "audit:ui": "node design/scripts/audit-ui.mjs",
+    "audit:slop": "node design/scripts/audit-slop.mjs",
+    "check": "npm run build && npm run audit:ui && npm run audit:slop",
+    "review": "node design/scripts/review.mjs",
+    "review:record": "node design/scripts/review.mjs record",
+    "review:check": "node design/scripts/review.mjs check",
+    "review:accept": "node design/scripts/review.mjs accept",
+    "verify": "npm run check && npm run review:check",
+    "prepare": "node design/scripts/setup-hooks.mjs",
+    "new": "node design/scripts/new-app.mjs"
+  },
+  "dependencies": {
+    "@fontsource/biz-udpgothic": "^6.0.0",
+    "@fontsource/inter": "^6.0.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.96.0",
+    "radix-ui": "^1.10.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwind-merge": "^3.7.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "playwright-core": "^1.66.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  }
+}

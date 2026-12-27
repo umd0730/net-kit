@@ -1,0 +1,18 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><title>悪い例</title>
+<!-- npm run audit:slop -- --self-test で使う。各項目を1つ以上含む -->
+<style>
+  body { font: 14px sans-serif; margin: 16px; } .card { border: 1px solid #ddd; border-left: 4px solid #6d28d9; border-radius: 12px; padding: 16px; width: 320px; }
+  .cta { background: linear-gradient(90deg, #7c3aed, #2563eb); color: #fff; box-shadow: 0 0 24px #7c3aed; } .badge { background: #dcfce7; border-radius: 99px; padding: 2px 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; } .box { height: 60px; width: 200px; overflow: auto; } li { display: flex; gap: 8px; width: 400px; }
+</style>
+<p style="font-size:11px;margin:0">FEATURES</p><h2 style="margin:0">業務をもっと自由に</h2>
+<div class="card"><h3 style="font-size:18px">通知設定</h3><p>通知の設定を行います。</p></div>
+<h3 style="font-size:20px">✨ 主な機能</h3><p style="font-size:13px">◆ 利用者1万人、10倍速い</p>
+<button class="cta" style="font-size:17px">OK</button><button>はい</button><span class="dot" style="display:block"></span>
+<ul><li>注文1<span class="badge">正常</span><button aria-label="詳細"><svg class="lucide lucide-chevron-right" stroke-width="2" width="16" height="16"></svg></button></li>
+<li>注文2<span class="badge">正常</span></li><li>注文3<span class="badge">正常</span></li><li>注文4<span class="badge">遅延</span></li></ul>
+<svg class="lucide" stroke-width="1" width="16" height="16"></svg>
+<div class="box">一覧<div style="height:400px"></div></div>
+<label><input type="checkbox">完了を通知する</label>
+<div role="dialog" aria-modal="true">確認<div role="dialog" aria-modal="true">本当に削除</div></div>
+</html>

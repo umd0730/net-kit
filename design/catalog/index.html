@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>部品見本</title>
+    <link rel="icon" href="data:," />
+    <script>
+      // 描画前に配色を決め、切り替わりのちらつきを防ぐ
+      try {
+        const t = JSON.parse(localStorage.getItem("ui:theme"))
+        if (t === "light" || t === "dark") document.documentElement.dataset.theme = t
+      } catch {}
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./main.tsx"></script>
+  </body>
+</html>

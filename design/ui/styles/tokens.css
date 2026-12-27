@@ -1,0 +1,213 @@
+/*
+ * デザイントークン。画面側で使ってよい値はこのファイルにあるものだけ。
+ * 色は light-dark(ライト, ダーク) で1か所に定義する。
+ * 変更したら npm run audit:ui でコントラスト比を確認する。
+ */
+@theme static {
+  /* Tailwind標準の余白・色・影・文字サイズをすべて無効にする。範囲外のクラスは生成されない */
+  --*: initial;
+
+  /* ---------- 色：面。無彩色。わずかに暖かくして、長時間見ても冷たく感じないようにする ---------- */
+  --color-bg: light-dark(oklch(0.97 0.002 90), oklch(0.16 0.002 90)); /* 外枠、ナビ */
+  --color-surface: light-dark(oklch(1 0 0), oklch(0.195 0.002 90)); /* 作業領域 */
+  --color-raised: light-dark(oklch(1 0 0), oklch(0.245 0.003 90)); /* メニュー、ダイアログ、つまみ */
+  --color-hover: light-dark(oklch(0.955 0.002 90), oklch(0.265 0.003 90)); /* ホバー、切り替えの溝 */
+  --color-selected: light-dark(oklch(0.95 0.025 250), oklch(0.29 0.045 250)); /* 選択中のセル、行 */
+  --color-scrim: light-dark(oklch(0.2 0.002 90 / 0.24), oklch(0.08 0.002 90 / 0.6)); /* モーダルの背後 */
+
+  /* ---------- 色：線 ---------- */
+  --color-border: light-dark(oklch(0.925 0.002 90), oklch(0.285 0.003 90)); /* 罫線、領域の境界 */
+  --color-border-strong: light-dark(oklch(0.865 0.003 90), oklch(0.375 0.004 90)); /* ボタン、浮いた面、見出しの下 */
+  --color-border-control: light-dark(oklch(0.62 0.004 90), oklch(0.58 0.004 90)); /* 入力欄の枠。背景と3:1以上 */
+
+  /* ---------- 色：文字 ---------- */
+  --color-text: light-dark(oklch(0.22 0.003 90), oklch(0.945 0.002 90));
+  --color-text-muted: light-dark(oklch(0.48 0.004 90), oklch(0.73 0.004 90)); /* 見出し、単位、目盛り、選んでいない選択肢 */
+  --color-text-disabled: light-dark(oklch(0.64 0.003 90), oklch(0.55 0.003 90));
+
+  /* ---------- 色：主ボタン。無彩色の一番濃い色を使い、色は状態とデータのために空けておく ---------- */
+  --color-primary: light-dark(oklch(0.24 0.003 90), oklch(0.94 0.002 90));
+  --color-primary-hover: light-dark(oklch(0.34 0.004 90), oklch(1 0 0));
+  --color-primary-active: light-dark(oklch(0.16 0.002 90), oklch(0.84 0.002 90));
+  --color-on-primary: light-dark(oklch(1 0 0), oklch(0.2 0.002 90));
+
+  /* ---------- 色：今いる場所。選択、フォーカス、編集中、対象の系列 ---------- */
+  --color-brand: light-dark(oklch(0.5 0.155 254), oklch(0.74 0.13 250));
+  --color-focus: var(--color-brand);
+
+  /* ---------- 色：状態。必ず形か文字を併用する ---------- */
+  --color-danger: light-dark(oklch(0.52 0.19 27), oklch(0.77 0.125 27)); /* 停止、削除、入力エラー */
+  --color-danger-subtle: light-dark(oklch(0.962 0.017 27), oklch(0.29 0.05 27));
+  --color-warning: light-dark(oklch(0.49 0.1 65), oklch(0.82 0.115 80)); /* 注意、期限超過 */
+
+  /* ---------- 色：時間軸で面として塗る設備の状態。意味はアンドンと同じで、机の上で見るため淡くする ---------- */
+  --color-state-run: light-dark(oklch(0.88 0.055 165), oklch(0.4 0.06 168));
+  --color-state-stop: light-dark(oklch(0.57 0.195 29), oklch(0.58 0.19 29));
+  --color-state-call: light-dark(oklch(0.86 0.14 90), oklch(0.8 0.14 90));
+  --color-state-setup: light-dark(oklch(0.8 0.07 252), oklch(0.45 0.09 254));
+  --color-state-off: light-dark(oklch(0.935 0.002 90), oklch(0.27 0.003 90));
+  --color-range: light-dark(oklch(0.955 0.025 165), oklch(0.285 0.03 168)); /* 管理値の範囲。測定値がこの帯の中にあれば正常 */
+  --color-on-stop: light-dark(oklch(1 0 0), oklch(1 0 0));
+  --color-on-call: light-dark(oklch(0.22 0.01 90), oklch(0.2 0.01 90));
+
+  /*
+   * ---------- 色：現場表示（アンドン） ----------
+   * 背景に使う。明暗の設定に関係なく同じ色にする。仕様は ANDON_SPEC.md
+   * 赤は朱色寄り、緑は青み寄りにし、明るさも離して色覚の差に備える。1色だけを変えない。
+   */
+  --color-andon-base: oklch(0.13 0.003 240); /* 区画の隙間、通信断 */
+  --color-andon-stop: oklch(0.58 0.19 31); /* 停止 */
+  --color-andon-stop-dim: oklch(0.4 0.13 31); /* 未対応の停止を点滅させるときの暗い側 */
+  --color-andon-call: oklch(0.86 0.17 92); /* 呼び出し、計画からの遅れ */
+  --color-andon-run: oklch(0.38 0.07 168); /* 運転。広い面積になるため最も抑える */
+  --color-andon-setup: oklch(0.52 0.13 256); /* 段取り */
+  --color-andon-off: oklch(0.22 0.004 240); /* 稼働予定なし */
+  --color-andon-light: oklch(1 0 0); /* 赤、緑、青、灰の上の文字 */
+  --color-andon-dark: oklch(0.18 0.01 92); /* 黄の上の文字 */
+
+  /* ---------- 文字 ---------- */
+  --font-sans: "Inter", "BIZ UDPGothic", "Noto Sans JP", "Hiragino Sans", sans-serif;
+  --default-mono-font-family: Consolas, "BIZ UDGothic", ui-monospace, monospace; /* 見本のコードだけに使う */
+  --text-axis: 0.75rem; /* 12px グラフの目盛り専用 */
+  --text-axis--line-height: 1.4;
+  --text-body: 0.875rem; /* 14px 本文、表、操作部品 */
+  --text-body--line-height: 1.65;
+  --text-heading: 1rem; /* 16px 画面名、領域の見出し */
+  --text-heading--line-height: 1.4;
+  --text-figure: 1.75rem; /* 28px 画面の主題となる数値 */
+  --text-figure--line-height: 1.3;
+  --text-touch: 2rem; /* 32px 現場の操作画面だけ */
+  --text-touch--line-height: 1.3;
+  /*
+   * 現場表示の文字。画面の高さに対する割合で決め、画面の大きさが変わっても見え方を保つ。
+   * 横長でない画面では幅で抑える。読める距離の求め方は ANDON_SPEC.md
+   */
+  --text-andon-name: min(6cqh, 3.4cqw); /* 設備名、状態。1080pxで65px */
+  --text-andon-name--line-height: 1.2;
+  --text-andon-number: min(12cqh, 9cqw); /* 経過時間、計画、実績。1080pxで130px */
+  --text-andon-number--line-height: 1;
+  --text-andon-hero: min(36cqh, 20cqw); /* 画面の主題。1画面に1つ。1080pxで389px */
+  --text-andon-hero--line-height: 1;
+  /* BIZ UDPGothicは2種類の太さしかない */
+  --font-weight-normal: 400;
+  --font-weight-bold: 700;
+
+  /* ---------- 余白。この7段階だけ ---------- */
+  --spacing-0: 0;
+  --spacing-px: 1px;
+  --spacing-1: 0.25rem; /* 4px  アイコンと文字、項目名と入力欄 */
+  --spacing-2: 0.5rem; /* 8px  部品どうし、セル内 */
+  --spacing-3: 0.75rem; /* 12px ボタンの左右 */
+  --spacing-4: 1rem; /* 16px 入力項目どうし、ペインの内側 */
+  --spacing-6: 1.5rem; /* 24px 領域の間、画面の外周 */
+  --spacing-8: 2rem; /* 32px 話題の切れ目 */
+  --spacing-12: 3rem; /* 48px 空の状態の上下 */
+
+  /* ---------- 寸法。余白には使わない ---------- */
+  --height-control: 2rem; /* 32px ボタン、入力欄 */
+  --height-row: 2.25rem; /* 36px 表と時間軸の行 */
+  --height-bar: 3rem; /* 48px 画面の見出しの帯、道具の帯 */
+  --size-check: 1.25rem; /* 20px 丸いチェック */
+  --width-switch: 2.25rem; /* 36px 切り替えのつまみの溝 */
+  --height-touch: 8rem; /* 128px 手袋で押すボタン。現場の操作画面だけ */
+  --width-control: 2rem; /* アイコンだけのボタン */
+  --width-nav: 14rem; /* 224px */
+  --width-rail: 3rem; /* 48px 折りたたんだナビ */
+  --width-menu: 14rem; /* 224px メニュー、絞り込みの選択肢 */
+  --width-pane: 20rem; /* 320px 入力や計算の列、帯を押して開く面 */
+  --width-dialog: 30rem; /* 480px */
+  --width-palette: 37.5rem; /* 600px 横断検索 */
+  --height-palette: 25rem; /* 400px 横断検索の結果 */
+  --height-code: 30rem; /* 480px 見本の下に開くコード */
+  --width-field-sm: 7.5rem; /* 120px 数値、日付 */
+  --width-field-md: 12.5rem; /* 200px 名称、選択 */
+  --width-field-lg: 20rem; /* 320px 検索、長い名称 */
+  --min-width-button: 4.5rem; /* 72px 日本語2文字でも押しやすい幅 */
+  --min-width-menu: 14rem;
+  --min-width-field-sm: 7.5rem;
+  --min-width-field-md: 12.5rem;
+  --min-width-field-lg: 20rem;
+  --flex-basis-field-md: 12.5rem;
+  --flex-basis-field-lg: 20rem;
+  --max-width-field-sm: 7.5rem;
+  --max-width-field-lg: 20rem;
+  --max-width-dialog: 30rem;
+  --max-width-prose: 40rem; /* 1行およそ45文字 */
+
+  /* ---------- 角丸、影 ---------- */
+  --radius-mark: 0.25rem; /* 4px 小さな印、帯、棒 */
+  --radius-control: 0.375rem; /* 6px 操作部品 */
+  --radius-overlay: 0.625rem; /* 10px 浮いた面、作業領域。内側の余白4px + 6px */
+  --shadow-control: 0 1px 2px light-dark(oklch(0.2 0.005 240 / 0.06), oklch(0 0 0 / 0.24)); /* 押せるものだけ */
+  --shadow-overlay: 0 8px 24px light-dark(oklch(0.2 0.005 240 / 0.12), oklch(0 0 0 / 0.4)), 0 2px 6px light-dark(oklch(0.2 0.005 240 / 0.06), oklch(0 0 0 / 0.24));
+
+  /* ---------- 重なり順 ---------- */
+  --z-index-cell: 1; /* 表のカーソル */
+  --z-index-pin: 2; /* 左に固定した列 */
+  --z-index-cursor: 3; /* 固定した列の上のカーソル */
+  --z-index-sticky: 10; /* 表の見出し */
+  --z-index-drawer: 20;
+  --z-index-dialog: 30;
+  --z-index-menu: 40; /* 選択肢、メニュー、ツールチップ */
+  --z-index-toast: 50;
+
+  /*
+   * ---------- 動き ----------
+   * 操作への反応だけに使う。上限は150ms。伝えることの種類は DESIGN.md の「動き」
+   */
+  --default-transition-duration: 100ms; /* 色の変化 */
+  --default-transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-move: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-return: cubic-bezier(0.2, 0.9, 0.34, 1.16); /* 押下からの戻り。わずかに行き過ぎる */
+  --transition-duration-press: 45ms; /* 押した瞬間 */
+  --transition-duration-return: 130ms; /* 離したとき */
+  --transition-duration-move: 150ms; /* 位置と大きさの変化 */
+  --transition-duration-hold: 800ms; /* 長押しが成立するまでの時間。進み具合の表示であり、待たせる演出ではない */
+  --animate-open: ui-open 150ms var(--ease-move); /* その場に開く */
+  --animate-close: ui-close 100ms ease-in forwards;
+  --animate-slide-right: ui-slide-right 150ms var(--ease-move); /* 右端の詳細 */
+  --animate-rise: ui-rise 150ms var(--ease-move); /* 結果の通知 */
+  --animate-draw: ui-draw 130ms var(--ease-move); /* チェックを描く */
+  --animate-nudge: ui-nudge 150ms ease-out; /* 直す場所を示す */
+  --animate-flash: ui-flash 1500ms linear; /* 追加、変化した行に色を付け、最後の150msで消す */
+  --animate-spin: ui-spin 800ms linear infinite; /* 読み込み中だけ */
+  --animate-andon-blink: ui-andon-blink 1400ms steps(1) infinite; /* 未対応の停止だけ。1秒に0.7回 */
+
+  /* ---------- 画面幅の区切り ---------- */
+  --breakpoint-md: 75rem; /* 1200px ナビを広げて表示し、詳細を横に並べる */
+
+  @keyframes ui-open { from { opacity: 0; scale: 0.98; } }
+  @keyframes ui-close { to { opacity: 0; } }
+  @keyframes ui-slide-right { from { opacity: 0; translate: 16px 0; } }
+  @keyframes ui-rise { from { opacity: 0; translate: 0 8px; } }
+  @keyframes ui-draw { from { stroke-dashoffset: 1; } }
+  @keyframes ui-flash { 0%, 90% { background-color: var(--color-selected); } }
+  @keyframes ui-nudge { 25% { translate: -4px 0; } 75% { translate: 4px 0; } }
+  @keyframes ui-andon-blink { 50% { background-color: var(--color-andon-stop-dim); } }
+  @keyframes ui-spin {
+    to { transform: rotate(360deg); }
+  }
+}
+
+/*
+ * shadcn/ui の色名。shadcn add した部品がその場で動くための対応表。
+ * 自作コードでは使わない。audit:ui が検出するので、上の名前へ置き換える。
+ */
+@theme static {
+  --color-background: var(--color-bg);
+  --color-foreground: var(--color-text);
+  --color-card: var(--color-surface);
+  --color-card-foreground: var(--color-text);
+  --color-popover: var(--color-raised);
+  --color-popover-foreground: var(--color-text);
+  --color-primary-foreground: var(--color-on-primary);
+  --color-secondary: var(--color-hover);
+  --color-secondary-foreground: var(--color-text);
+  --color-muted: var(--color-hover);
+  --color-muted-foreground: var(--color-text-muted);
+  --color-accent: var(--color-hover);
+  --color-accent-foreground: var(--color-text);
+  --color-destructive: var(--color-danger);
+  --color-input: var(--color-border-control);
+  --color-ring: var(--color-focus);
+}

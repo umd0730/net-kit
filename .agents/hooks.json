@@ -1,0 +1,5 @@
+{
+  "ui-gate": {
+    "Stop": [{ "type": "command", "command": "node ./design/scripts/stop-gate.mjs antigravity", "timeout": 600 }]
+  }
+}

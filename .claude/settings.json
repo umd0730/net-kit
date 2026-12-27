@@ -1,0 +1,7 @@
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PROJECT_DIR}/design/scripts/stop-gate.mjs\" claude", "timeout": 600 }] }
+    ]
+  }
+}

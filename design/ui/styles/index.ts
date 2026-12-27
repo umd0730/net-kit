@@ -1,0 +1,5 @@
+import "@fontsource/inter/400.css"
+import "@fontsource/inter/700.css"
+import "@fontsource/biz-udpgothic/400.css"
+import "@fontsource/biz-udpgothic/700.css"
+import "./globals.css"
