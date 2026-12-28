@@ -245,6 +245,8 @@ pub struct NetKit {
     pub dark: bool,
     pub picking_nic: bool,
     pub focus: FocusHandle,
+    /// IP設定を適用する前の確認の「キャンセル」
+    pub ip_cancel: FocusHandle,
     closing: bool,
 }
 
@@ -279,6 +281,7 @@ impl NetKit {
             dark: false,
             picking_nic: false,
             focus,
+            ip_cancel: cx.focus_handle(),
             closing: false,
         };
         if let Some(error) = nic_error {
@@ -654,9 +657,14 @@ impl NetKit {
         let label = nic
             .map_or("NICがありません", |n| n.name.as_str())
             .to_owned();
-        let address = nic
-            .and_then(|n| n.addresses.first())
-            .map_or("—".to_owned(), |a| a.ip.to_string());
+        let address = match nic {
+            Some(nic) if !nic.up => "切断中".into(),
+            Some(nic) => nic
+                .addresses
+                .first()
+                .map_or("IPアドレスなし".into(), |a| a.ip.to_string()),
+            None => String::new(),
+        };
         div()
             .id("sidebar")
             .flex()

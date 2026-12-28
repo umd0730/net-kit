@@ -151,6 +151,14 @@ enum IpItem {
     Profile(Profile),
 }
 
+/// 適用してよいかを確かめている間の、変更の内容
+pub struct Asking {
+    guid: String,
+    config: IpConfig,
+    /// 履歴に残す設定名
+    label: String,
+}
+
 #[derive(Default)]
 pub struct Network {
     pub states: Vec<State>,
@@ -181,7 +189,8 @@ pub struct Network {
     /// 台帳から宛先を選ぶ一覧を開いているか
     pub picking_targets: bool,
     /// 適用してよいかを確かめている、NICと設定
-    pub ip_asking: Option<(String, IpConfig)>,
+    pub ip_asking: Option<Asking>,
+    saving_profile: bool,
 }
 
 impl Network {
@@ -283,7 +292,7 @@ const NICS: &[ui::Col] = &[
     ui::col("状態", 0.4, 72.),
     ui::col("IPアドレス", 0.8, 192.),
     ui::col("割り当て", 0.4, 80.),
-    ui::col("エラー", 0.4, 72.).right(),
+    ui::col("エラーと破棄", 0.4, 112.).right(),
     ui::col("リンク速度", 0.4, 96.).right(),
     ui::col("説明", 2.4, 160.),
 ];
@@ -479,6 +488,14 @@ impl NetKit {
         };
         // 同じIPアドレスを別の機器も使っているときに、その機器を「このPC」と呼ばない
         let name = |ip: &Ipv4Addr, mac: Option<&str>| match names.get(ip) {
+            // 重複しているときは、台帳の機器ではないほうに機器名を付けない
+            Some((_, known))
+                if page == Page::Duplicate
+                    && !known.is_empty()
+                    && mac.is_some_and(|mac| mac != known) =>
+            {
+                SharedString::default()
+            }
             Some((name, _)) => name.clone(),
             None if state.own.contains(ip) && mac == Some(state.own_mac.as_str()) => {
                 "このPC".into()
@@ -526,7 +543,15 @@ impl NetKit {
         };
         let rows = Rc::new(rows);
         let targets = ui::grouped(state.targets);
+        // 欄に入りきらない宛先も、送る前に数で確かめられるようにする
+        let entered = addr::parse_targets(&normalized(&state.fields.get("targets", cx)))
+            .map_or(0, |list| list.len());
         let progress = match page {
+            Page::Ping | Page::Ports
+                if entered > 0 && (state.targets == 0 || self.network.picking_targets) =>
+            {
+                format!("宛先 {}件を選択中", ui::grouped(entered))
+            }
             _ if state.targets == 0 => String::new(),
             Page::Ping => {
                 let answered = state
@@ -719,11 +744,11 @@ impl NetKit {
             view.network.scans.entry(page).or_default().selected = None;
         });
         let mut pane = ui::pane("scan-detail", ip.to_string(), close, cx);
-        pane = pane.child(if !name.is_empty() {
-            ui::fact("機器名", name, cx)
-        } else {
-            ui::fact("機器名", ui::toned("台帳にありません", Tone::Muted), cx)
-        });
+        if !name.is_empty() {
+            pane = pane.child(ui::fact("機器名", name, cx));
+        } else if !known {
+            pane = pane.child(ui::fact("機器名", ui::toned("台帳にない", Tone::Muted), cx));
+        }
         if let Some(replies) = state.pings.get(&ip).filter(|_| page == Page::Ping) {
             pane = pane.children(replies.iter().enumerate().map(|(index, reply)| {
                 // 一覧と同じく、台帳にない空きアドレスの応答なしは異常ではない
@@ -754,21 +779,28 @@ impl NetKit {
                 cx,
             ));
         }
-        pane = pane.children(owners.iter().map(|owner| {
+        let picked = state.selected.map_or(0, |(_, index)| usize::from(index));
+        pane = pane.children(owners.iter().enumerate().map(|(index, owner)| {
             div()
+                // 2台以上あるときは、一覧で選んだほうに同じ色を付ける
+                .when(owners.len() > 1 && index == picked, |block| {
+                    block.bg(cx.theme().accent)
+                })
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(ui::fact("応答したMACアドレス", owner.mac.clone(), cx))
-                .child(ui::fact(
-                    "台帳との照合",
-                    compare(
-                        device.map(|d| &d.mac),
-                        &owner.mac,
-                        state.own.contains(&ip).then_some(&state.own_mac),
-                    ),
-                    cx,
-                ))
+                .when(known || state.own.contains(&ip), |block| {
+                    block.child(ui::fact(
+                        "台帳との照合",
+                        compare(
+                            device.map(|d| &d.mac),
+                            &owner.mac,
+                            state.own.contains(&ip).then_some(&state.own_mac),
+                        ),
+                        cx,
+                    ))
+                })
                 .child(ui::fact("メーカー", owner.vendor.unwrap_or("不明"), cx))
                 .when(page == Page::Duplicate, |facts| {
                     facts.child(ui::fact("応答回数", format!("{}回", owner.count), cx))
@@ -805,8 +837,8 @@ impl NetKit {
                 scan.fields.get("targets", cx)
             });
         // 範囲で入れた宛先も、選んでいるものとして印を付ける
-        let entered = addr::parse_targets(&normalized(&text))
-            .unwrap_or_default()
+        let entered = addr::parse_targets(&normalized(&text)).unwrap_or_default();
+        let entered = entered
             .into_iter()
             .map(|ip| ip.to_string())
             .collect::<HashSet<_>>();
@@ -843,9 +875,10 @@ impl NetKit {
             "target-picker",
             "台帳から選ぶ",
             self.network.picking_targets,
+            Anchor::TopLeft,
             choices,
             cx,
-            |view, open, _| view.network.picking_targets = open,
+            |view, open| view.network.picking_targets = open,
             move |view, index, window, cx| {
                 let fields = &mut view.network.scans.entry(page).or_default().fields;
                 let text = toggle_targets(&fields.get("targets", cx), &targets[index]);
@@ -1048,16 +1081,16 @@ impl NetKit {
             ))
             .child(summary);
         let right = ui::bar()
-            .children(
-                [("元に戻す", true), ("やり直す", false)].map(|(label, back)| {
-                    let steps = &self.network.watch_steps;
-                    ui::control(label, label)
-                        .disabled(self.network.saving_watch || steps.peek(back).is_none())
-                        .on_click(
-                            cx.listener(move |app, _, window, cx| app.step_watch(back, window, cx)),
-                        )
-                }),
-            )
+            .child({
+                let (steps, saving) = (&self.network.watch_steps, self.network.saving_watch);
+                let (undo, redo) = (steps.peek(true), steps.peek(false));
+                ui::steps(
+                    !saving && undo.is_some(),
+                    !saving && redo.is_some(),
+                    cx,
+                    |app, back, window, cx| app.step_watch(back, window, cx),
+                )
+            })
             .child(
                 ui::control("watch-export", "記録をCSVに保存").on_click(cx.listener(
                     |app, _, window, cx| {
@@ -1454,10 +1487,31 @@ impl NetKit {
                     }
                     watch
                 });
+                // 戻す操作では、書きかけの内容を残す
+                let kept = step.is_some() && app.keep_watch_draft(cx);
                 let net = &mut app.network;
                 net.states = states;
-                net.discard_watch();
+                if kept {
+                    net.close_watch();
+                } else {
+                    net.discard_watch();
+                }
+                // 戻して監視がなくなったら、新しい監視の書きかけにする
+                if next.is_none()
+                    && let Some(draft) = net.watch_drafts.remove(&id).filter(|_| kept)
+                {
+                    net.watch_drafts.insert(0, draft);
+                }
                 let message = match (&next, step) {
+                    (None, Some(_)) if kept => {
+                        "監視を取り消しました。書きかけの内容は「監視を追加」に残しています"
+                    }
+                    (_, Some(true)) if kept => {
+                        "元に戻しました。書きかけの内容は、その行を開くと続きから入力できます"
+                    }
+                    (_, Some(false)) if kept => {
+                        "やり直しました。書きかけの内容は、その行を開くと続きから入力できます"
+                    }
                     (_, Some(true)) => "元に戻しました",
                     (_, Some(false)) => "やり直しました",
                     (Some(_), None) => "監視を保存しました",
@@ -1534,7 +1588,10 @@ impl NetKit {
                     .into_iter()
                     .next()
                     .unwrap_or(ui::toned("なし", Tone::Muted));
-                let errors = n.counters.in_errors + n.counters.out_errors;
+                let errors = n.counters.in_errors
+                    + n.counters.out_errors
+                    + n.counters.in_discards
+                    + n.counters.out_discards;
                 vec![
                     n.name.clone().into(),
                     if n.up {
@@ -1820,7 +1877,7 @@ impl NetKit {
                     ),
             );
         let pane = match &self.network.ip_asking {
-            Some((guid, config)) => self.ip_question(guid, config, cx),
+            Some(Asking { guid, config, .. }) => self.ip_question(guid, config, cx),
             None => pane,
         };
         let table = if history {
@@ -1898,14 +1955,34 @@ impl NetKit {
                             .flex_1()
                             .min_w_0()
                             .gap_3()
-                            .child(ui::choice(
-                                "ip-view",
-                                &[(false, "登録した設定"), (true, "変更の履歴")],
-                                history,
-                                true,
-                                cx,
-                                |app, history, _, _| app.network.settings_history = history,
-                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .justify_between()
+                                    .pr_2()
+                                    .gap_2()
+                                    .child(ui::choice(
+                                        "ip-view",
+                                        &[(false, "登録した設定"), (true, "変更の履歴")],
+                                        history,
+                                        true,
+                                        cx,
+                                        |app, history, _, _| app.network.settings_history = history,
+                                    ))
+                                    .child({
+                                        let steps = &self.network.ip_steps;
+                                        let (undo, redo) = (steps.peek(true), steps.peek(false));
+                                        ui::steps(
+                                            undo.is_some(),
+                                            redo.is_some(),
+                                            cx,
+                                            |app, back, window, cx| {
+                                                app.step_profile(back, window, cx)
+                                            },
+                                        )
+                                    }),
+                            )
                             .when(history, |list| {
                                 list.child(
                                     div()
@@ -1928,7 +2005,7 @@ impl NetKit {
         // 確かめている間に別のNICへ替えたら、適用しない
         self.network
             .ip_asking
-            .take_if(|(guid, _)| Some(&*guid) != self.nic.as_ref());
+            .take_if(|asking| Some(&asking.guid) != self.nic.as_ref());
         let config = self
             .nics
             .iter()
@@ -1948,6 +2025,8 @@ impl NetKit {
 
     fn put_ip_form(&mut self, form: IpForm, window: &mut Window, cx: &mut Context<Self>) {
         let net = &mut self.network;
+        // 確かめている内容と欄の値を食い違わせない
+        net.ip_asking = None;
         net.ip_fixed = form.fixed;
         net.active_profile = form.active;
         net.ip.put(IP_KEYS, form.values, window, cx);
@@ -2036,6 +2115,10 @@ impl NetKit {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // 保存が終わる前にもう一度押されても、同じ設定を2件作らない
+        if std::mem::replace(&mut self.network.saving_profile, true) {
+            return;
+        }
         let before = self.network.profiles.iter().find(|p| p.id == id).cloned();
         let store = self.backend.store.clone();
         self.background(
@@ -2050,6 +2133,7 @@ impl NetKit {
                 None => store.remove_profile(id).map(|()| None),
             },
             move |app, result, window, cx| {
+                app.network.saving_profile = false;
                 let next = match result {
                     Ok(next) => next,
                     Err(error) => return app.error(Page::Ip, error, cx),
@@ -2059,6 +2143,7 @@ impl NetKit {
                 let message = match (&next, step) {
                     (_, Some(true)) => "元に戻しました",
                     (_, Some(false)) => "やり直しました",
+                    (Some(_), None) if before.is_some() => "登録を更新しました",
                     (Some(_), None) => "設定を登録しました",
                     (None, None) => "登録を削除しました。Ctrl+Z で元に戻せます",
                 };
@@ -2090,9 +2175,14 @@ impl NetKit {
             read_config(&self.network.ip, !self.network.ip_fixed, cx).map(|config| (nic, config))
         });
         match request {
-            Ok(request) => {
-                self.network.ip_asking = Some(request);
-                self.focus.focus(window, cx);
+            Ok((guid, config)) => {
+                self.network.ip_asking = Some(Asking {
+                    guid,
+                    config,
+                    label: self.network.ip.get("name", cx).to_string(),
+                });
+                // 続けて Enter を押しても、適用されないようにする
+                self.ip_cancel.focus(window, cx);
                 self.clear_status(Page::Ip, cx);
             }
             Err(error) => {
@@ -2142,24 +2232,31 @@ impl NetKit {
                         ui::primary("ip-confirm", "適用")
                             .on_click(cx.listener(|app, _, window, cx| app.apply_ip(window, cx))),
                     )
-                    .child(ui::control("ip-cancel", "キャンセル").on_click(cx.listener(
-                        |app, _, window, cx| {
-                            app.network.ip_asking = None;
-                            ui::focus_table(window, cx);
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        ui::control("ip-cancel", "キャンセル")
+                            .track_focus(&self.ip_cancel)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.network.ip_asking = None;
+                                ui::focus_table(window, cx);
+                                cx.notify();
+                            })),
+                    ),
             )
     }
 
-    fn apply_ip(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some((guid, config)) = self.network.ip_asking.take() else {
+    fn apply_ip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(asking) = self.network.ip_asking.take() else {
             return;
         };
+        let Asking {
+            guid,
+            config,
+            label,
+        } = asking;
+        ui::focus_table(window, cx);
         if self.sample {
             return;
         }
-        let label = self.network.ip.get("name", cx).to_string();
         let store = self.backend.store.clone();
         self.network.applying = true;
         self.status(Page::Ip, "IP設定を適用中", false, cx);

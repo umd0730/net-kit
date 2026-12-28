@@ -499,7 +499,8 @@ fn states() -> Vec<State> {
                 enabled: state != "stopped",
             },
             state,
-            since: Some(NOW - if state == "down" { 7 } else { 120 } * MINUTE),
+            // 通信断の記録と食い違わないようにする
+            since: Some(NOW - [120, 189, 19, 7, 0, 120, 0][row] * MINUTE),
             last: (state != "stopped").then_some(Sample {
                 watch: id,
                 at: NOW,

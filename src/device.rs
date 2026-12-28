@@ -185,20 +185,29 @@ impl NetKit {
                     .disabled(saving)
                     .on_click(cx.listener(|view, _, window, cx| view.import_devices(window, cx))),
             )
-            .child(ui::control("export", "CSVに保存").on_click(cx.listener(
-                |view, _, window, cx| {
-                    let rows = std::iter::once(COLUMNS.iter().map(|c| c.name.to_owned()).collect())
-                        .chain(
-                            view.devices
-                                .ledger
-                                .devices
-                                .iter()
-                                .map(|d| values(d).map(str::to_owned).into()),
+            .child(
+                ui::control(
+                    "export",
+                    if state.indices.len() < state.ledger.devices.len() {
+                        format!(
+                            "絞り込んだ{}件をCSVに保存",
+                            ui::grouped(state.indices.len())
                         )
+                    } else {
+                        "CSVに保存".into()
+                    },
+                )
+                .disabled(state.indices.is_empty() && !state.ledger.devices.is_empty())
+                .on_click(cx.listener(|view, _, window, cx| {
+                    let rows = std::iter::once(COLUMNS.iter().map(|c| c.name.to_owned()).collect())
+                        .chain(view.devices.indices.iter().map(|index| {
+                            let device = &view.devices.ledger.devices[*index];
+                            values(device).map(str::to_owned).into()
+                        }))
                         .collect();
                     view.save_csv(Page::Ledger, "機器台帳.csv", rows, window, cx);
-                },
-            )));
+                })),
+            );
         let selected = state.editor.as_ref().and_then(|id| {
             state
                 .indices
@@ -218,6 +227,8 @@ impl NetKit {
         let detail = state.editor.clone().map(|editing| {
             let editing_existing = editing.is_some();
             let fields = &mut self.devices.edit;
+            // IPアドレスがなければ、渡す宛先がない
+            let reachable = fields.ip("ip", "", cx).is_ok();
             let form = ui::pane(
                 "device-editor",
                 if editing_existing {
@@ -270,6 +281,7 @@ impl NetKit {
                             .into_iter()
                             .map(|page| {
                                 ui::control(format!("device-to-{}", page.title()), page.title())
+                                    .disabled(!reachable)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         let ip = view.devices.edit.get("ip", cx);
                                         let name = view.devices.edit.get("name", cx);
@@ -298,20 +310,12 @@ impl NetKit {
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("{}件", self.devices.indices.len())),
                     )
-                    .child(
-                        ui::control("undo", "元に戻す")
-                            .disabled(saving || no_undo)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.step_ledger(true, window, cx)
-                            })),
-                    )
-                    .child(
-                        ui::control("redo", "やり直す")
-                            .disabled(saving || no_redo)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.step_ledger(false, window, cx)
-                            })),
-                    ),
+                    .child(ui::steps(
+                        !saving && !no_undo,
+                        !saving && !no_redo,
+                        cx,
+                        |view, back, window, cx| view.step_ledger(back, window, cx),
+                    )),
             )
             .child(
                 div()
@@ -695,9 +699,7 @@ impl NetKit {
                         rows.into_iter()
                             .map(|row| {
                                 let status = match row.kind {
-                                    "invalid" => {
-                                        "読み取れません。6桁か12桁の0〜9、A〜Fで入力してください"
-                                    }
+                                    "invalid" => "読み取れません（6桁か12桁の16進数）",
                                     "local" => "端末が自分で決めたアドレス（メーカー不明）",
                                     "multicast" => "一斉送信用のアドレス",
                                     "unknown" => "一覧にない割り当て",
@@ -777,6 +779,8 @@ impl NetKit {
             view.devices.mac_row = row;
             cx.notify();
         });
+        // 枠のある行と、コピーする行をいつも同じにする
+        let moved = select.clone();
         let selected = (!rows.is_empty()).then_some(self.devices.mac_row);
         div()
             .flex()
@@ -799,6 +803,7 @@ impl NetKit {
             .child(
                 ui::table("vendors", VENDORS, rows)
                     .click(select)
+                    .moved(moved)
                     .selected(selected)
                     .empty("MACアドレスを入れて検索すると、メーカーが並びます。先頭の6桁だけでも調べられます")
                     .render(window, cx),

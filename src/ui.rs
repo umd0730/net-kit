@@ -62,7 +62,12 @@ pub fn activate(
         .tab_stop(true)
         .cursor_pointer()
         .focus_visible(move |style| style.border_1().border_color(focus_color))
-        .on_click(move |_, window, cx| click(window, cx))
+        .on_click(move |event, window, cx| {
+            // キーで押したときは、下の on_key_down が受け取る
+            if !matches!(event, ClickEvent::Keyboard(_)) {
+                click(window, cx);
+            }
+        })
         .on_key_down(move |event, window, cx| {
             match event.keystroke.key.as_str() {
                 "enter" | "space" => action(window, cx),
@@ -287,25 +292,39 @@ pub struct Choice {
     pub heading: bool,
 }
 
+#[expect(clippy::too_many_arguments)]
 pub fn picker<T: 'static>(
     id: &'static str,
     label: impl Into<SharedString>,
     open: bool,
+    anchor: Anchor,
     choices: Vec<Choice>,
-    cx: &Context<T>,
-    toggle: impl Fn(&mut T, bool, &mut Context<T>) + 'static,
+    cx: &mut Context<T>,
+    toggle: impl Fn(&mut T, bool) + 'static,
     pick: impl Fn(&mut T, usize, &mut Window, &mut Context<T>) + 'static,
-) -> Popover {
+) -> Div {
     const ROWS: usize = 10;
     let count = choices.len();
     let choices = Rc::new(choices);
     let pick = row_callback(cx, pick);
     let (accent, ring) = (cx.theme().accent, cx.theme().ring);
-    Popover::new(id)
+    let (cursor, scroll) = cx
+        .default_global::<Tables>()
+        .pickers
+        .entry(id)
+        .or_default()
+        .clone();
+    let keys = (cursor.clone(), scroll.clone(), pick.clone());
+    let popover = Popover::new(id)
         .open(open)
-        .on_open_change(cx.listener(move |view, open, _, cx| {
-            toggle(view, *open, cx);
-            cx.notify();
+        .anchor(anchor)
+        .on_open_change(cx.listener({
+            let cursor = cursor.clone();
+            move |view, open, _, cx| {
+                cursor.set(0);
+                toggle(view, *open);
+                cx.notify();
+            }
         }))
         .trigger(
             control(SharedString::from(format!("{id}-open")), label)
@@ -313,7 +332,7 @@ pub fn picker<T: 'static>(
                 .when(open, |button| button.bg(accent).border_color(ring)),
         )
         .content(move |_, _, _| {
-            let (choices, pick) = (choices.clone(), pick.clone());
+            let (choices, pick, cursor) = (choices.clone(), pick.clone(), cursor.clone());
             // ui-original: 台帳や接続の数が増えても、見えている行だけを描いて選べるようにする。
             uniform_list("choices", count, move |range, _, cx| {
                 let (accent, ring) = (cx.theme().accent, cx.theme().ring);
@@ -321,9 +340,11 @@ pub fn picker<T: 'static>(
                 range
                     .map(|index| {
                         let choice = &choices[index];
-                        let pick = pick.clone();
-                        let row = div()
+                        let (pick, at) = (pick.clone(), cursor.clone());
+                        div()
                             .id(index)
+                            .role(Role::Button)
+                            .aria_label(choice.label.clone())
                             .w_full()
                             .flex()
                             .items_center()
@@ -331,8 +352,12 @@ pub fn picker<T: 'static>(
                             .h(px(HEIGHT_CONTROL))
                             .px_2()
                             .rounded(px(SPACING_1))
+                            .border_1()
+                            .border_color(transparent_black())
+                            .cursor_pointer()
                             .when(choice.chosen, |row| row.bg(accent))
                             .when(!choice.chosen, |row| row.hover(move |s| s.bg(hover)))
+                            .when(index == cursor.get(), |row| row.border_color(ring))
                             .when(choice.heading, |row| row.font_weight(FontWeight::BOLD))
                             .child(
                                 div()
@@ -341,14 +366,109 @@ pub fn picker<T: 'static>(
                                     .truncate()
                                     .child(choice.label.clone()),
                             )
-                            .when(choice.chosen, |row| row.child("選択中"));
-                        activate(row, ring, move |window, cx| pick(index, window, cx))
+                            .when(choice.chosen, |row| row.child("選択中"))
+                            .on_click(move |_, window, cx| {
+                                at.set(index);
+                                pick(index, window, cx);
+                            })
                     })
                     .collect::<Vec<_>>()
             })
+            .track_scroll(&scroll)
             .w(px(WIDTH_FIELD_LG))
             .h(px(HEIGHT_CONTROL * count.min(ROWS) as f32))
+        });
+    // 一覧の中のキー操作を、入力欄の Enter や表の矢印として扱わせない
+    div()
+        .on_key_down(move |event, window, cx| {
+            let (cursor, scroll, pick) = &keys;
+            let key = event.keystroke.key.as_str();
+            let last = count.saturating_sub(1);
+            let next = match key {
+                "up" if open => cursor.get().saturating_sub(1),
+                "down" if open => (cursor.get() + 1).min(last),
+                "home" if open => 0,
+                "end" if open => last,
+                "enter" | "space" => {
+                    if open {
+                        pick(cursor.get().min(last), window, cx);
+                    }
+                    return cx.stop_propagation();
+                }
+                _ => return,
+            };
+            cursor.set(next);
+            scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+            window.refresh();
+            cx.stop_propagation();
         })
+        .child(popover)
+}
+
+/// 矢印キーで上下に送れる欄にする。入力欄やボタンのない、読むだけの長い詳細で使う
+pub fn readable(
+    area: Stateful<Div>,
+    id: &'static str,
+    scroll: Option<&UniformListScrollHandle>,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let focus = cx.focus_handle().tab_stop(true);
+    let (focus, own) = cx
+        .default_global::<Tables>()
+        .readers
+        .entry(id)
+        .or_insert_with(|| (focus, ScrollHandle::new()))
+        .clone();
+    let handle = match scroll {
+        Some(list) => list.0.borrow().base_handle.clone(),
+        None => own.clone(),
+    };
+    let ring = cx.theme().ring;
+    area.track_focus(&focus)
+        .when(scroll.is_none(), |area| area.track_scroll(&own))
+        .focus_visible(move |style| style.border_color(ring))
+        .on_key_down(move |event, window, cx| {
+            let page = handle.bounds().size.height - px(HEIGHT_ROW);
+            let (now, end) = (handle.offset(), handle.max_offset().y);
+            let y = match event.keystroke.key.as_str() {
+                "up" => now.y + px(HEIGHT_ROW),
+                "down" => now.y - px(HEIGHT_ROW),
+                "pageup" => now.y + page,
+                "pagedown" => now.y - page,
+                "home" => px(0.),
+                "end" => -end,
+                _ => return,
+            };
+            handle.set_offset(point(now.x, y.min(px(0.)).max(-end)));
+            window.refresh();
+            cx.stop_propagation();
+        })
+}
+
+/// 一覧の位置を覚えておくもの
+pub fn list_scroll(id: &'static str, cx: &mut App) -> UniformListScrollHandle {
+    let pickers = &mut cx.default_global::<Tables>().pickers;
+    pickers.entry(id).or_default().1.clone()
+}
+
+/// 元に戻す、やり直す
+pub fn steps<T: 'static>(
+    can_undo: bool,
+    can_redo: bool,
+    cx: &Context<T>,
+    step: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+) -> Div {
+    let step = Rc::new(step);
+    let buttons = [
+        ("undo", "元に戻す", true, can_undo),
+        ("redo", "やり直す", false, can_redo),
+    ];
+    bar().children(buttons.map(|(id, label, back, enabled)| {
+        let step = step.clone();
+        control(id, label)
+            .disabled(!enabled)
+            .on_click(cx.listener(move |view, _, window, cx| step(view, back, window, cx)))
+    }))
 }
 
 /// 見出しと値の1行
@@ -527,6 +647,8 @@ impl TableState {
 #[derive(Default)]
 struct Tables {
     states: HashMap<&'static str, Rc<TableState>>,
+    pickers: HashMap<&'static str, (Rc<Slot<usize>>, UniformListScrollHandle)>,
+    readers: HashMap<&'static str, (FocusHandle, ScrollHandle)>,
     last: Option<Rc<TableState>>,
 }
 

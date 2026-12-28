@@ -73,7 +73,7 @@ pub enum Mode {
 }
 
 /// 送り先の欄に入れると、接続中の相手すべてへ送る
-const EVERYONE: &str = "全員";
+const EVERYONE: &str = "すべての相手";
 
 impl Mode {
     fn value(self) -> &'static str {
@@ -154,7 +154,7 @@ const PACKETS: &[ui::Col] = &[
 const LOG: &[ui::Col] = &[
     ui::col("時刻", 0.2, 112.),
     ui::col("操作", 0.2, 64.),
-    ui::col("データ", 4., 280.),
+    ui::col("データ", 4., 176.),
     ui::col("相手", 0.6, 168.),
 ];
 
@@ -436,6 +436,11 @@ impl NetKit {
                     })),
             )
             .child(
+                ui::control("capture-close", "結果を閉じる")
+                    .disabled(!have_session)
+                    .on_click(cx.listener(|app, _, window, cx| app.close_capture(window, cx))),
+            )
+            .child(
                 ui::control(
                     "capture-save",
                     if have_session && filtered {
@@ -446,11 +451,6 @@ impl NetKit {
                 )
                 .disabled(!have_session || status.packets == 0 || filtered && total == 0)
                 .on_click(cx.listener(|app, _, window, cx| app.export_capture(window, cx))),
-            )
-            .child(
-                ui::control("capture-close", "結果を閉じる")
-                    .disabled(!have_session)
-                    .on_click(cx.listener(|app, _, window, cx| app.close_capture(window, cx))),
             );
         if cfg!(windows) && !os::is_admin() && pcap::version().is_none() {
             actions = actions.child(
@@ -568,6 +568,7 @@ impl NetKit {
                         }),
                 )
             });
+        let detail = detail.map(|pane| ui::readable(pane, "packet-detail", None, cx));
         let last = (offset + BATCH).min(total);
         let mut table = ui::table("packets", PACKETS, Rc::new(rows))
             .keys(keys)
@@ -705,7 +706,10 @@ impl NetKit {
                 self.clear_status(Page::Capture, cx);
                 self.refresh_capture(window, cx);
             }
-            Err(error) => self.error(Page::Capture, error, cx),
+            Err(error) => {
+                self.tools.capture_fields.focus_wrong(window, cx);
+                self.error(Page::Capture, error, cx);
+            }
         }
     }
 
@@ -1116,8 +1120,13 @@ impl NetKit {
                     .justify_between()
                     .gap_4()
                     .child(
+                        // 件数が増えても折り返さず、表が動かないようにする
                         div()
                             .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .gap_4()
                             .child(
                                 div()
@@ -1199,14 +1208,15 @@ impl NetKit {
                 heading: false,
             })
             .collect();
-        // 画面の下にあるので、上へ開く
         ui::picker(
             "peer-picker",
             "送り先を選ぶ",
             self.tools.picking_peer,
+            // 画面の下にあるので、上へ開く
+            Anchor::BottomLeft,
             choices,
             cx,
-            |app, open, _| app.tools.picking_peer = open,
+            |app, open| app.tools.picking_peer = open,
             move |app, index, window, cx| {
                 let name = names[index].clone();
                 app.tools.comm_fields.set("peer", name, window, cx);
@@ -1214,7 +1224,6 @@ impl NetKit {
                 app.clear_status(Page::Comm, cx);
             },
         )
-        .anchor(Anchor::BottomLeft)
     }
 
     /// 選んでいた送り先が切れたら、古い値を残さない
@@ -1225,6 +1234,10 @@ impl NetKit {
             return;
         }
         fields.set("peer", "", window, cx);
+        // 自分で終えたときは、相手が切ったと知らせない
+        if !self.tools.comm_alive {
+            return;
+        }
         self.status(
             Page::Comm,
             "送り先の相手が切断しました。送り先を選び直してください",
@@ -1238,6 +1251,7 @@ impl NetKit {
         let hex = self.tools.hex;
         let data = log.data(hex, usize::MAX);
         let size = log.data.as_ref().map_or(0, |data| data.len() / 2);
+        let scroll = ui::list_scroll("comm-data", cx);
         let lines = Rc::new(match &log.data {
             Some(data) if hex => data
                 .as_bytes()
@@ -1246,44 +1260,45 @@ impl NetKit {
                 .collect(),
             _ => wrapped(&data),
         });
-        ui::pane(
-            "comm-detail",
-            format!("{}の記録", log.kind),
-            ui::close("close-log", cx, |app, _, _| app.tools.open_log = None),
-            cx,
-        )
-        .child(ui::fact("日時", date(log.at), cx))
-        .when(!log.peer.is_empty(), |pane| {
-            pane.child(ui::fact("相手", log.peer.clone(), cx))
-        })
-        .when(!log.text.is_empty(), |pane| pane.child(log.text.clone()))
-        .when(log.data.is_some(), |pane| {
-            pane.child(ui::fact(
-                "大きさ",
-                format!("{} バイト", ui::grouped(size)),
+        let pane =
+            ui::pane(
+                "comm-detail",
+                format!("{}の記録", log.kind),
+                ui::close("close-log", cx, |app, _, _| app.tools.open_log = None),
                 cx,
-            ))
-            .child(
-                ui::bar().child(
-                    ui::control("copy-log", "データをコピー").on_click(cx.listener(
-                        move |app, _, _, cx| {
+            )
+            .child(ui::fact("日時", date(log.at), cx))
+            .when(!log.peer.is_empty(), |pane| {
+                pane.child(ui::fact("相手", log.peer.clone(), cx))
+            })
+            .when(!log.text.is_empty(), |pane| pane.child(log.text.clone()))
+            .when(log.data.is_some(), |pane| {
+                pane.child(ui::fact(
+                    "大きさ",
+                    format!("{} バイト", ui::grouped(size)),
+                    cx,
+                ))
+                .child(
+                    ui::bar().child(ui::control("copy-log", "データをコピー").on_click(
+                        cx.listener(move |app, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(data.clone()));
                             app.status(Page::Comm, "データをコピーしました", false, cx);
-                        },
+                        }),
                     )),
-                ),
-            )
-            .child(
-                // ui-original: 6万バイトのデータでも遅くならないよう、見えている行だけを描く。
-                uniform_list("comm-data", lines.len(), move |range, _, _| {
-                    range
-                        .map(|index| div().whitespace_nowrap().child(lines[index].clone()))
-                        .collect::<Vec<_>>()
-                })
-                .flex_1()
-                .min_h_0(),
-            )
-        })
+                )
+                .child(
+                    // ui-original: 6万バイトのデータでも遅くならないよう、見えている行だけを描く。
+                    uniform_list("comm-data", lines.len(), move |range, _, _| {
+                        range
+                            .map(|index| div().whitespace_nowrap().child(lines[index].clone()))
+                            .collect::<Vec<_>>()
+                    })
+                    .track_scroll(&scroll)
+                    .flex_1()
+                    .min_h_0(),
+                )
+            });
+        ui::readable(pane, "comm-detail", Some(&scroll), cx)
     }
 
     fn start_comm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1374,7 +1389,7 @@ impl NetKit {
         } else {
             read_text(&text)
         };
-        let peer = input.get("peer", cx).trim().to_owned();
+        let peer = normalized(&input.get("peer", cx)).trim().to_owned();
         let peers = &self.tools.peers;
         let peer = match self.tools.mode {
             Mode::Client => String::new(),
@@ -1382,6 +1397,13 @@ impl NetKit {
             Mode::Server if peer.is_empty() && peers.len() > 1 => {
                 input.focus("peer", window, cx);
                 let message = "2台以上とつながっています。送り先を選んでください";
+                return self.status(Page::Comm, message, true, cx);
+            }
+            Mode::Server if !peer.is_empty() && !peers.contains(&peer) => {
+                input.focus("peer", window, cx);
+                let message = format!(
+                    "{peer} とはつながっていません。「送り先を選ぶ」から選び直してください"
+                );
                 return self.status(Page::Comm, message, true, cx);
             }
             Mode::Udp if !peer.is_empty() && peer.parse::<SocketAddr>().is_err() => {
