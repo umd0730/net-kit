@@ -1,16 +1,12 @@
 # AGENTS.md
 
-業務アプリに共通するデザインシステム。新しいアプリも、作り直すアプリも、ここから始める。
+## 画面を作る、直すとき
 
-## このリポジトリを直すとき
-
-- 文書には、普遍的な考え方、構造、見本を書く。細かな禁止事項は `design/scripts/audit-ui.mjs` に入れて機械で調べる
-- 部品を足す、変えるときは、`design/catalog/samples` の見本と `design/COMPONENT_SPEC.md` の表も同時に直す
-- `src/apps/{plc,design,exec}` は、部品を組み合わせた参考例。部品は参考例に依存させず、参考例はアプリに入れない
-- `src/` はアプリの画面だけ。部品は `design/ui`、見本は `design/catalog`。画面まるごとの見本は置かない。どのアプリも同じ形になってしまうため
-- `design/starter/` は新しいアプリに入るファイル。`npm run new` で作ったアプリの `npm run check` が通ることを確かめる
-- 一番上には、ツールがそこに置くことを求めるファイルだけを置く。ほかは `design/` に入れる
-- 画面を見て判断できることは文書へ、機械で判定できることは `design/scripts/audit-*.mjs` へ入れる。AIスロップの規則を変えたら、`design/scripts/slop-bad.html` と `slop-good.html` も直す
+1. `design/DESIGN.md` を読み、利用者が最初に知りたいことと、その場で変えるものを書き出す
+2. 構成を2つ以上考えて選ぶ。枠も主役の形も自由に決めてよい。よくある管理画面の形から始めない。現場に掲示する画面は `design/ANDON_SPEC.md` に従う
+3. 主役を作り、周りの操作は `design/COMPONENT_SPEC.md` の表から部品を選んで、`design/catalog/samples` の見本を写す
+4. ボタンや入力欄などの基本の部品を自作するときも、承認は要らない。理由を `ui-original:` で1文残す
+5. 一度見直し、隠しても仕事が進む言葉、囲み、色を外す（`design/DESIGN.md` の「引き算」）
 
 ## 終える前に
 
@@ -27,4 +23,6 @@
 ## 約束
 
 - 画面の文言、説明、コミットメッセージは日本語。コードの識別子は英語
-- コミットの件名は `feat: 〜できるようにする` の形。1文で説明できる単位に分ける
+- 色、余白、寸法は `design/ui/styles/tokens.css` の名前を使う
+- 同じ作り方を2か所目で使うときは、`design/ui` の部品にし、`design/catalog/samples` に見本を足す
+- 画面は `src/` に作り、`src/main.tsx` の一覧に1行ずつ登録する

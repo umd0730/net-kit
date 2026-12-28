@@ -2,7 +2,7 @@
 export function Home() {
   return (
     <main className="p-6">
-      <h1 className="text-heading font-bold">アプリ名</h1>
+      <h1 className="text-heading font-bold">net-kit</h1>
     </main>
   )
 }
