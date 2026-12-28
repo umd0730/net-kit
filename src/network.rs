@@ -7,7 +7,9 @@ use crate::{
     ui::{self, Tone},
 };
 use gpui::{prelude::*, *};
-use gpui_component::{ActiveTheme, Disableable, switch::Switch};
+use gpui_component::{
+    ActiveTheme, Disableable, IconName, input::InputEvent, switch::Switch, tooltip::Tooltip,
+};
 use netkit_core::{
     Error, Result, addr,
     ipconfig::{Cidr, IpConfig},
@@ -30,13 +32,14 @@ pub struct ScanState {
     pub fields: Fields,
     rows: BTreeMap<(Ipv4Addr, u16), ui::Cells>,
     pub pings: BTreeMap<Ipv4Addr, Vec<Reply>>,
+    targets_changes: Option<Subscription>,
     stop: Option<CancellationToken>,
     method: &'static str,
     pub received: u32,
     /// 調べる宛先の数と、1つの宛先を調べる回数
     pub targets: u32,
-    /// 調べた宛先。欄の宛先を選び直したかを見分ける
-    sent: Vec<Ipv4Addr>,
+    /// 調べた宛先、ポート、NIC。欄を書き換えた後も、結果がどの条件のものかを示す
+    pub asked: SharedString,
     pub rounds: u32,
     /// 最後まで調べたか
     pub finished: bool,
@@ -100,7 +103,7 @@ impl<T: Clone> History<T> {
 }
 
 const WATCH_KEYS: [&str; 6] = ["name", "host", "port", "interval", "timeout", "fails"];
-const IP_KEYS: [&str; 5] = ["addresses", "gateways", "dns", "name", "group"];
+const IP_KEYS: [&str; 6] = ["addresses", "gateways", "dns", "name", "group", "masks"];
 
 /// 監視の入力欄の値
 #[derive(Clone, PartialEq)]
@@ -141,9 +144,30 @@ impl WatchForm {
 /// IP設定の入力欄の値
 #[derive(Clone, PartialEq)]
 struct IpForm {
-    values: [String; 5],
+    values: [String; 6],
+    masks: bool,
     fixed: bool,
     active: Option<i64>,
+    device: Option<(Ipv4Addr, String)>,
+}
+
+impl IpForm {
+    /// CIDRとサブネットマスクの表記の違いを除いて、値が同じか
+    fn same_values(&self, other: &Self) -> bool {
+        let plain = |form: &Self| {
+            let mut form = form.clone();
+            let mask_text = form.masks.then(|| normalized(&form.values[5]));
+            if let Ok(addresses) = netkit_core::ipconfig::parse_addresses(
+                &normalized(&form.values[0]),
+                mask_text.as_deref(),
+            ) {
+                (form.values[0], form.values[5]) = format_addresses(&addresses, false);
+                form.masks = false;
+            }
+            form
+        };
+        plain(self) == plain(other)
+    }
 }
 
 /// IP設定の画面で戻せるもの。欄の値を写す操作と、登録の変更を同じ順に戻す
@@ -151,6 +175,14 @@ struct IpForm {
 enum IpItem {
     Form(IpForm),
     Profile(Profile),
+    Applied(Applied),
+}
+
+/// NICに適用した設定
+#[derive(Clone, PartialEq)]
+struct Applied {
+    guid: String,
+    config: IpConfig,
 }
 
 /// 適用してよいかを確かめている間の、変更の内容
@@ -159,6 +191,10 @@ pub struct Asking {
     config: IpConfig,
     /// 履歴に残す設定名
     label: String,
+    device: Option<String>,
+    from_form: bool,
+    /// 適用を元に戻す（true）か、やり直す（false）とき
+    step: Option<bool>,
 }
 
 #[derive(Default)]
@@ -179,6 +215,9 @@ pub struct Network {
     pub outages: Vec<Outage>,
     pub ip: Fields,
     ip_fixed: bool,
+    ip_touched: bool,
+    ip_masks: bool,
+    ip_device: Option<(Ipv4Addr, String)>,
     profiles: Vec<Profile>,
     ip_steps: History<IpItem>,
     /// NIC から写した値。手で変えていなければ、NIC を替えたときに入れ直す
@@ -196,6 +235,10 @@ pub struct Network {
 }
 
 impl Network {
+    pub fn busy(&self) -> bool {
+        self.applying || self.saving_profile || self.saving_watch
+    }
+
     pub fn has_runs(&self) -> bool {
         self.scans.values().any(|scan| scan.stop.is_some())
     }
@@ -210,7 +253,9 @@ impl Network {
         IpForm {
             values: self.ip.values(IP_KEYS, cx),
             fixed: self.ip_fixed,
+            masks: self.ip_masks,
             active: self.active_profile,
+            device: self.ip_device.clone(),
         }
     }
 
@@ -437,12 +482,24 @@ impl NetKit {
             state.subnet = subnet.clone();
         }
         let running = state.stop.is_some();
-        let mut inputs = ui::bar().child(fields.field(
-            "targets",
-            "宛先（例 192.168.3.1-50, 192.168.3.0/24）",
-            &subnet,
+        // 次に調べる件数は欄に、調べ終えた件数と条件は結果に出す
+        let entered = addr::parse_targets(&normalized(&fields.get("targets", cx)))
+            .map_or(0, |list| list.len());
+        let input = fields.entity("targets", window, cx);
+        if state.targets_changes.is_none() {
+            state.targets_changes =
+                Some(
+                    cx.subscribe_in(&input, window, |_, _, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    }),
+                );
+        }
+        let mut inputs = ui::bar().child(ui::field(
+            format!("次の宛先 {}件（例 192.168.3.0/24）", ui::grouped(entered)),
+            &input,
             WIDTH_FIELD_LG,
-            window,
             cx,
         ));
         inputs = inputs.children(from_ledger);
@@ -550,37 +607,57 @@ impl NetKit {
         };
         let rows = Rc::new(rows);
         let targets = ui::grouped(state.targets);
-        // 欄に入りきらない宛先も、送る前に数で確かめられるようにする
-        let mut list =
-            addr::parse_targets(&normalized(&state.fields.get("targets", cx))).unwrap_or_default();
-        list.sort_unstable();
-        let entered = list.len();
-        let changed = !state.sent.is_empty() && list != state.sent;
+        let ping_summary = (page == Page::Ping).then(|| {
+            let answered = state
+                .pings
+                .values()
+                .filter(|replies| {
+                    replies
+                        .iter()
+                        .any(|reply| matches!(reply, Reply::Ok { .. }))
+                })
+                .count();
+            let silent = state
+                .pings
+                .values()
+                .filter(|replies| {
+                    replies.len() == state.rounds as usize
+                        && replies
+                            .iter()
+                            .all(|reply| !matches!(reply, Reply::Ok { .. }))
+                })
+                .count();
+            let sent = state.pings.values().map(Vec::len).sum::<usize>();
+            ui::summary(
+                [
+                    (
+                        "測定対象",
+                        format!("{}件", ui::grouped(state.targets)).into(),
+                    ),
+                    ("応答あり", format!("{}件", ui::grouped(answered)).into()),
+                    (
+                        "応答なし",
+                        ui::toned(
+                            format!("{}件", ui::grouped(silent)),
+                            if silent > 0 { Tone::Bad } else { Tone::Plain },
+                        ),
+                    ),
+                    (
+                        "送信",
+                        format!(
+                            "{} / {}回",
+                            ui::grouped(sent),
+                            ui::grouped(state.targets * state.rounds)
+                        )
+                        .into(),
+                    ),
+                ],
+                cx,
+            )
+        });
         let progress = match page {
-            Page::Ping | Page::Ports
-                if entered > 0
-                    && (state.targets == 0
-                        || self.network.picking_targets
-                        // 送った後に宛先を選び直したら、次に送る数を見せる
-                        || state.stop.is_none() && changed) =>
-            {
-                format!("宛先 {}件を選択中", ui::grouped(entered))
-            }
             _ if state.targets == 0 => String::new(),
-            Page::Ping => {
-                let answered = state
-                    .pings
-                    .values()
-                    .filter(|replies| replies.iter().any(|r| matches!(r, Reply::Ok { .. })))
-                    .count();
-                let sent = state.pings.values().map(Vec::len).sum::<usize>();
-                format!(
-                    "応答した宛先 {} / {targets}件　送信 {} / {}回",
-                    ui::grouped(answered),
-                    ui::grouped(sent),
-                    ui::grouped(state.targets * state.rounds)
-                )
-            }
+            Page::Ping => String::new(),
             Page::Ports => {
                 let open = state
                     .rows
@@ -606,6 +683,7 @@ impl NetKit {
             ),
         };
         let progress = match state.method {
+            _ if page == Page::Ping => String::new(),
             "" => progress,
             method => format!("{progress}　{method}"),
         };
@@ -625,6 +703,27 @@ impl NetKit {
             }
             (Page::Arp, _) if state.finished => "調べた範囲に、応答した機器はありません",
             _ => empty,
+        };
+        let asked = Some(state.asked.clone())
+            .filter(|asked| !asked.is_empty())
+            .map(|asked| {
+                let full = asked.clone();
+                div()
+                    .id("scan-asked")
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().muted_foreground)
+                    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                    .child(format!("調べた条件　{asked}"))
+            });
+        // 狭い幅では件数の横に入りきらないので、次の行に出す
+        let narrow = matches!(page, Page::Ping | Page::Ports)
+            && ui::room(window) < 2. * WIDTH_PANE + WIDTH_FIELD_LG;
+        let (measured, beside, below) = match page {
+            // 調べる前から場所を取り、結果が出ても表を動かさない
+            _ if narrow => (None, None, Some(div().h(px(SPACING_6)).children(asked))),
+            Page::Ping => (asked, None, None),
+            _ => (None, asked, None),
         };
         let open_only = state.open_only;
         let export = rows.clone();
@@ -670,25 +769,34 @@ impl NetKit {
                     })),
             )
             .child(
-                ui::control("scan-export", "CSVに保存")
-                    .disabled(export.is_empty())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        let csv =
-                            std::iter::once(columns.iter().map(|c| c.name.to_owned()).collect())
-                                .chain(
-                                    export
-                                        .iter()
-                                        .map(|row| row.iter().map(ToString::to_string).collect()),
-                                )
-                                .collect();
-                        // ボタンの幅を変えて表を動かさないよう、絞り込みは保存後に知らせる
-                        let part = if page == Page::Ports && open_only {
-                            "開いているポートだけを "
-                        } else {
-                            ""
-                        };
-                        view.save_part(page, "調査結果.csv", csv, part, window, cx);
-                    })),
+                ui::control(
+                    "scan-export",
+                    if page == Page::Ports && open_only {
+                        "開いているポートをCSVに保存"
+                    } else {
+                        "CSVに保存"
+                    },
+                )
+                // 長いほうの言葉の幅を取っておき、絞り込んでも折り返しを変えない
+                .when(page == Page::Ports, |button| {
+                    button.w(px(WIDTH_FIELD_MD + SPACING_6))
+                })
+                .disabled(export.is_empty())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    let csv = std::iter::once(columns.iter().map(|c| c.name.to_owned()).collect())
+                        .chain(
+                            export
+                                .iter()
+                                .map(|row| row.iter().map(ToString::to_string).collect()),
+                        )
+                        .collect();
+                    let part = if page == Page::Ports && open_only {
+                        "開いているポートだけを "
+                    } else {
+                        ""
+                    };
+                    view.save_part(page, "調査結果.csv", csv, part, window, cx);
+                })),
             );
         let id = match page {
             Page::Ping => "ping-results",
@@ -712,32 +820,37 @@ impl NetKit {
             .min_h_0()
             .gap_3()
             .child(form)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .h(px(HEIGHT_CONTROL))
-                    .when(page == Page::Ports, |line| {
-                        line.child(ui::choice(
-                            "port-view",
-                            &[(false, "すべて"), (true, "開いているポートだけ")],
-                            open_only,
-                            true,
-                            cx,
-                            |view, open, _, _| {
-                                view.network.scans.entry(Page::Ports).or_default().open_only = open
-                            },
-                        ))
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(progress),
-                    ),
-            )
+            .children(ping_summary.map(|summary| summary.children(measured)))
+            .when(page != Page::Ping, |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_4()
+                        .h(px(HEIGHT_CONTROL))
+                        .when(page == Page::Ports, |line| {
+                            line.child(ui::choice(
+                                "port-view",
+                                &[(false, "すべて"), (true, "開いているポートだけ")],
+                                open_only,
+                                true,
+                                cx,
+                                |view, open, _, _| {
+                                    view.network.scans.entry(Page::Ports).or_default().open_only =
+                                        open
+                                },
+                            ))
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(progress),
+                        )
+                        .children(beside),
+                )
+            })
+            .children(below)
             .child(
                 div()
                     .flex()
@@ -803,6 +916,9 @@ impl NetKit {
                 },
                 cx,
             ));
+        }
+        if let Some(device) = device.filter(|d| page != Page::Ping && !d.maker.is_empty()) {
+            pane = pane.child(ui::fact("台帳のメーカー", device.maker.clone(), cx));
         }
         let picked = state.selected.map_or(0, |(_, index)| usize::from(index));
         pane = pane.children(owners.iter().enumerate().map(|(index, owner)| {
@@ -957,13 +1073,13 @@ impl NetKit {
             }
         };
         let (targets, rounds) = match &spec {
-            Scan::Ping(spec) => (spec.targets.clone(), spec.count),
-            Scan::Ports(spec) => (spec.targets.clone(), spec.ports.len() as u32),
-            Scan::Arp(spec) => (spec.targets.clone(), spec.rounds),
+            Scan::Ping(spec) => (spec.targets.len(), spec.count),
+            Scan::Ports(spec) => (spec.targets.len(), spec.ports.len() as u32),
+            Scan::Arp(spec) => (spec.targets.len(), spec.rounds),
         };
-        let own_mac = (self.nics.iter())
+        let (own_mac, nic_name) = (self.nics.iter())
             .find(|nic| Some(&nic.guid) == self.nic.as_ref())
-            .map_or(String::new(), |nic| nic.mac.clone());
+            .map_or_else(Default::default, |nic| (nic.mac.clone(), nic.name.clone()));
         let stop = CancellationToken::new();
         let state = self
             .network
@@ -974,16 +1090,14 @@ impl NetKit {
             return;
         }
         state.stop = Some(stop.clone());
+        state.asked = asked(page, &state.fields, &nic_name, cx);
         state.rows.clear();
         state.owners.clear();
         state.pings.clear();
         state.selected = None;
         state.own.clear();
         state.own_mac = own_mac;
-        state.targets = targets.len() as u32;
-        // 選んだ順番が違っても、同じ宛先とみなす
-        state.sent = targets;
-        state.sent.sort_unstable();
+        state.targets = targets as u32;
         state.rounds = rounds;
         state.finished = false;
         state.received = 0;
@@ -1062,52 +1176,34 @@ impl NetKit {
         // 始めたばかりで、まだ結果のない監視
         let waiting = states.len() - down - up - stopped;
         let show_history = self.network.history;
-        let summary = div()
-            .flex()
-            .items_center()
-            .gap_4()
-            .h(px(HEIGHT_CONTROL))
-            .child(if down > 0 {
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(cx.theme().danger)
-                    .child(format!("通信断 {down}件"))
-            } else {
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("通信断 0件")
-            })
-            .child(format!("応答あり {up}件"))
-            .when(waiting > 0, |line| {
-                line.child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("応答待ち {waiting}件")),
-                )
-            })
-            .child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("停止 {stopped}件")),
-            );
-        let left = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(ui::choice(
-                "watch-view",
-                &[(false, "監視一覧"), (true, "通信断の記録")],
-                show_history,
-                true,
-                cx,
-                |app, history, window, cx| {
-                    app.network.history = history;
-                    app.keep_watch_draft(cx);
-                    app.network.close_watch();
-                    app.load_watch_history(window, cx);
-                },
-            ))
-            .child(summary);
+        let summary = ui::summary(
+            [
+                (
+                    "通信断",
+                    ui::toned(
+                        format!("{down}件"),
+                        if down > 0 { Tone::Bad } else { Tone::Plain },
+                    ),
+                ),
+                ("応答あり", format!("{up}件").into()),
+                ("応答待ち", format!("{waiting}件").into()),
+                ("停止", format!("{stopped}件").into()),
+            ],
+            cx,
+        );
+        let left = ui::choice(
+            "watch-view",
+            &[(false, "監視一覧"), (true, "通信断の記録")],
+            show_history,
+            true,
+            cx,
+            |app, history, window, cx| {
+                app.network.history = history;
+                app.keep_watch_draft(cx);
+                app.network.close_watch();
+                app.load_watch_history(window, cx);
+            },
+        );
         let right = ui::bar()
             .child({
                 let (steps, saving) = (&self.network.watch_steps, self.network.saving_watch);
@@ -1185,6 +1281,7 @@ impl NetKit {
             .flex()
             .flex_col()
             .gap_3()
+            .child(summary)
             .child(bar)
             .child(div().flex().flex_1().min_h_0().child(table).children(pane))
     }
@@ -1294,15 +1391,29 @@ impl NetKit {
             .fold(1.0_f64, f64::max);
         let muted = cx.theme().muted_foreground;
         let (up, down) = (cx.theme().ring, cx.theme().danger);
-        let lost = buckets.iter().filter(|b| b.ok == 0).count();
+        let first = now / 60_000 - 59;
+        let minutes = (first..=first + 59)
+            .map(|minute| buckets.iter().find(|bucket| bucket.at / 60_000 == minute))
+            .collect::<Vec<_>>();
+        let lost = minutes
+            .iter()
+            .flatten()
+            .filter(|bucket| bucket.ok == 0)
+            .count();
         let caption = if buckets.is_empty() {
             "記録はまだありません".to_owned()
-        } else if lost > 0 {
-            format!("最大 {:.2} ms　失敗 {lost}分", max / 1000.)
         } else {
-            format!("最大 {:.2} ms", max / 1000.)
+            let answered = buckets.iter().any(|bucket| bucket.avg.is_some());
+            [
+                answered.then(|| format!("最大 {:.2} ms", max / 1000.)),
+                (lost > 0).then(|| format!("応答なし 合計{lost}分")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("　")
         };
-        // ui-original: 棒の下端の赤い印で応答のない1分を示し、応答時間の変化と同じ時間軸で見比べられるようにする。
+        // ui-original: 応答がなかった時刻だけを軸の下に置き、色が見えにくい場合も応答時間と位置で区別できるようにする。
         div()
             .flex()
             .flex_col()
@@ -1322,21 +1433,33 @@ impl NetKit {
                     .h(px(HEIGHT))
                     .border_b_1()
                     .border_color(cx.theme().input)
-                    .children((0..60).map(|minute| {
-                        // 記録のない1分は空けて、時刻の位置をずらさない
-                        let from = now / 60_000 - 59 + minute;
-                        let Some(bucket) = buckets.iter().find(|b| b.at / 60_000 == from) else {
+                    .children(minutes.iter().map(|bucket| {
+                        let Some(time) = bucket.and_then(|bucket| bucket.avg) else {
                             return div().flex_1();
                         };
-                        let height = bucket.avg.map_or(SPACING_2, |time| {
-                            (f64::from(HEIGHT) * time / max).max(2.) as f32
-                        });
                         div()
                             .flex_1()
                             .border_r_1()
                             .border_color(cx.theme().background)
-                            .bg(if bucket.ok == 0 { down } else { up })
-                            .h(px(height))
+                            .bg(up)
+                            .h(px(
+                                (f64::from(HEIGHT) * time / max).max(f64::from(SPACING_1)) as f32,
+                            ))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .h(px(SPACING_1))
+                    .children(minutes.iter().map(|bucket| {
+                        div()
+                            .flex_1()
+                            .when(bucket.is_some_and(|bucket| bucket.ok == 0), |tick| {
+                                tick.h_full()
+                                    .border_r_1()
+                                    .border_color(cx.theme().background)
+                                    .bg(down)
+                            })
                     })),
             )
             .child(
@@ -1382,21 +1505,62 @@ impl NetKit {
     }
 
     /// 保存していない入力があれば、行ごとに残す
+    pub fn has_network_drafts(&self, cx: &App) -> bool {
+        let net = &self.network;
+        let watch_changed = net.editing_watch
+            && self.watch_form(cx)
+                != WatchForm::of(
+                    self.watch_of(net.selected_watch.unwrap_or_default())
+                        .as_ref(),
+                );
+        let current = net.ip_input(cx);
+        let saved = if let Some(profile) = self
+            .network
+            .profiles
+            .iter()
+            .find(|p| Some(p.id) == current.active)
+        {
+            ip_form(&profile.config, Some(profile), current.masks)
+        } else {
+            self.nics
+                .iter()
+                .find(|n| Some(&n.guid) == self.nic.as_ref())
+                .and_then(|n| n.config.as_ref())
+                .map_or_else(
+                    || IpForm {
+                        values: Default::default(),
+                        fixed: false,
+                        masks: current.masks,
+                        active: None,
+                        device: None,
+                    },
+                    |config| ip_form(config, None, current.masks),
+                )
+        };
+        watch_changed || !net.watch_drafts.is_empty() || (net.ip_touched && current != saved)
+    }
+
+    fn watch_form(&self, cx: &App) -> WatchForm {
+        let net = &self.network;
+        WatchForm {
+            values: net.watch.values(WATCH_KEYS, cx),
+            tcp: net.watch_tcp,
+            enabled: net.watch_enabled,
+        }
+    }
+
     fn keep_watch_draft(&mut self, cx: &App) -> bool {
         if !self.network.editing_watch {
             return false;
         }
         let id = self.network.selected_watch.unwrap_or_default();
         let saved = WatchForm::of(self.watch_of(id).as_ref());
-        let net = &mut self.network;
-        let form = WatchForm {
-            values: net.watch.values(WATCH_KEYS, cx),
-            tcp: net.watch_tcp,
-            enabled: net.watch_enabled,
-        };
+        let form = self.watch_form(cx);
         let changed = form != saved;
         if changed {
-            net.watch_drafts.insert(id, form);
+            self.network.watch_drafts.insert(id, form);
+        } else {
+            self.network.watch_drafts.remove(&id);
         }
         changed
     }
@@ -1694,7 +1858,7 @@ impl NetKit {
                 )
             };
             let guid = n.guid.clone();
-            let used = Some(&n.guid) == self.nic.as_ref();
+            let (up, used) = (n.up, Some(&n.guid) == self.nic.as_ref());
             let close = ui::close("nic-close", cx, |app, _, _| app.network.open_nic = None);
             ui::pane("nic-detail", n.name.clone(), close, cx)
                 .child(n.description.clone())
@@ -1723,21 +1887,29 @@ impl NetKit {
                 .child(ui::fact("送信エラー", lost(c.out_errors), cx))
                 .child(ui::fact("受信の破棄", lost(c.in_discards), cx))
                 .child(ui::fact("送信の破棄", lost(c.out_discards), cx))
+                .when(!n.up, |pane| {
+                    pane.child("切断中は調査できません。IP設定の変更はできます。")
+                })
                 .child(
                     ui::bar().child(
                         ui::primary(
                             "nic-use",
-                            if used {
+                            if !up {
+                                "このNICのIP設定を開く"
+                            } else if used {
                                 "調査に使用中"
                             } else {
                                 "調査に使う"
                             },
                         )
-                        .disabled(used)
+                        .disabled(up && used)
                         .on_click(cx.listener(
                             move |app, _, window, cx| {
                                 app.nic = Some(guid.clone());
                                 app.start_ip_form(window, cx);
+                                if !up {
+                                    app.go(Page::Ip, window, cx);
+                                }
                                 cx.notify();
                             },
                         )),
@@ -1795,6 +1967,47 @@ impl NetKit {
         );
     }
 
+    pub fn prepare_device_ip(
+        &mut self,
+        ip: Ipv4Addr,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go(Page::Ip, window, cx);
+        let prefix = self
+            .nics
+            .iter()
+            .find(|nic| Some(&nic.guid) == self.nic.as_ref())
+            .and_then(|nic| {
+                nic.addresses
+                    .iter()
+                    .filter(|a| addr::same_subnet(a.ip, ip, a.prefix))
+                    .max_by_key(|a| a.prefix)
+            })
+            .map(|a| a.prefix.to_string())
+            .unwrap_or_default();
+        self.change_ip_form(
+            IpForm {
+                values: [
+                    format!("{ip}/{prefix}"),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ],
+                masks: false,
+                fixed: true,
+                active: None,
+                device: Some((ip, name.to_owned())),
+            },
+            window,
+            cx,
+        );
+        self.network.ip.focus("addresses", window, cx);
+    }
+
     pub fn ip_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         const FULL: f32 = ui::PANE_BODY;
         let current = self
@@ -1802,8 +2015,6 @@ impl NetKit {
             .iter()
             .find(|n| Some(&n.guid) == self.nic.as_ref());
         let current_config = current.and_then(|n| n.config.clone());
-        let title = |text: &str| current.map_or(text.to_owned(), |n| format!("{}の{text}", n.name));
-        let (title_now, title_next) = (title("現在の設定"), title("変更後の設定"));
         let addresses = current
             .map(|n| {
                 nic_addresses(n)
@@ -1815,11 +2026,23 @@ impl NetKit {
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| "IPアドレスなし".into());
         let method = current.map_or("", assignment);
+        let nic_name = current
+            .map_or("NICがありません", |nic| nic.name.as_str())
+            .to_owned();
+        let nic_picker = self.nic_picker(true, nic_name, cx);
+        let device = self
+            .network
+            .ip_device
+            .as_ref()
+            .map(|(ip, name)| format!("{name}（{ip}）"));
         let net = &mut self.network;
+        net.ip_touched = true;
         let history = net.settings_history;
         let active_profile = net.active_profile;
         let applying = net.applying;
         let fixed = net.ip_fixed;
+        let masks = net.ip_masks;
+        let saving = net.saving_profile;
         let fields = &mut net.ip;
         let inputs = div()
             .flex()
@@ -1836,15 +2059,39 @@ impl NetKit {
                     |app, fixed, _, _| app.network.ip_fixed = fixed,
                 ),
             ))
+            // DHCPの間も場所を残し、下の欄とボタンを動かさない
+            .child(ui::choice(
+                "ip-format",
+                &[(false, "CIDR"), (true, "サブネットマスク")],
+                masks,
+                fixed && !applying,
+                cx,
+                |app, masks, window, cx| app.switch_ip_format(masks, window, cx),
+            ))
             .child(fields.field_if(
                 "addresses",
-                "IPアドレス（例 192.168.1.10/24）",
+                if masks {
+                    "IPアドレス"
+                } else {
+                    "IPアドレス（例 192.168.1.10/24）"
+                },
                 "",
                 FULL,
                 fixed,
                 window,
                 cx,
             ))
+            .when(masks, |form| {
+                form.child(fields.field_if(
+                    "masks",
+                    "サブネットマスク",
+                    "",
+                    FULL,
+                    fixed && !applying,
+                    window,
+                    cx,
+                ))
+            })
             .child(fields.field_if("gateways", "ゲートウェイ", "", FULL, fixed, window, cx))
             .child(fields.field(
                 "dns",
@@ -1866,63 +2113,64 @@ impl NetKit {
             .child(fields.field("group", "設備", "", FULL, window, cx));
         let can_apply =
             cfg!(any(windows, feature = "review")) && current_config.is_some() && !applying;
-        let pane = ui::pane("ip-pane", title_next, None, cx)
-            .child(ui::on_enter(inputs, cx, |app, window, cx| {
-                app.ask_ip(window, cx)
-            }))
-            .child(
-                ui::bar()
-                    .child(
-                        ui::primary("ip-apply", "IP設定を適用")
-                            .disabled(!can_apply)
-                            .on_click(cx.listener(|app, _, window, cx| app.ask_ip(window, cx))),
-                    )
-                    .child(
-                        ui::control("ip-load", "現在の設定を写す")
-                            .disabled(current_config.is_none())
-                            .on_click(
-                                cx.listener(|app, _, window, cx| app.load_current_ip(window, cx)),
-                            ),
-                    ),
-            )
-            .child(ui::on_enter(register, cx, |app, window, cx| {
-                app.save_profile(window, cx)
-            }))
-            .child(
-                ui::bar()
-                    .child(
-                        ui::control(
-                            "ip-save",
-                            if active_profile.is_some() {
-                                "登録を更新"
-                            } else {
-                                "設定を登録"
-                            },
+        let pane =
+            ui::pane("ip-pane", "変更後の設定", None, cx)
+                .when_some(device, |pane, device| {
+                    pane.child(div().text_color(cx.theme().warning).child(format!(
+                        "{device} と同じIPを使うと、同じネットワークでは重複します。"
+                    )))
+                })
+                .child(ui::on_enter(inputs, cx, |app, window, cx| {
+                    app.ask_ip(window, cx)
+                }))
+                .child(
+                    ui::bar()
+                        .child(
+                            ui::primary("ip-apply", "IP設定を適用")
+                                .disabled(!can_apply)
+                                .on_click(cx.listener(|app, _, window, cx| app.ask_ip(window, cx))),
                         )
-                        .disabled(applying)
-                        .on_click(cx.listener(|app, _, window, cx| app.save_profile(window, cx))),
-                    )
-                    .child(
-                        ui::control("ip-remove", "削除")
-                            .disabled(active_profile.is_none() || applying)
-                            .on_click(
-                                cx.listener(|app, _, window, cx| app.remove_profile(window, cx)),
-                            ),
-                    )
-                    .child(
-                        ui::control("ip-new", "選択を解除")
-                            .disabled(active_profile.is_none() || applying)
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                let mut form = app.network.ip_input(cx);
-                                form.active = None;
-                                form.values[3].clear();
-                                form.values[4].clear();
-                                app.change_ip_form(form, window, cx);
-                            })),
-                    ),
-            );
+                        .child(
+                            ui::control("ip-load", "現在の設定を写す")
+                                .disabled(current_config.is_none())
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.load_current_ip(window, cx)
+                                })),
+                        ),
+                )
+                .child(ui::on_enter(register, cx, |app, window, cx| {
+                    app.save_profile(app.network.active_profile.is_none(), window, cx)
+                }))
+                .child(
+                    ui::bar()
+                        .child(
+                            ui::control("ip-new", "新規追加")
+                                .icon(IconName::Plus)
+                                .tooltip("今の欄の内容を、別の設定として登録")
+                                .disabled(applying || saving)
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.save_profile(true, window, cx)
+                                })),
+                        )
+                        .when(active_profile.is_some(), |bar| {
+                            bar.child(
+                                ui::control("ip-save", "登録を更新")
+                                    .disabled(applying || saving)
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        app.save_profile(false, window, cx)
+                                    })),
+                            )
+                            .child(
+                                ui::control("ip-remove", "削除")
+                                    .disabled(applying || saving)
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        app.remove_profile(window, cx)
+                                    })),
+                            )
+                        }),
+                );
         let pane = match &self.network.ip_asking {
-            Some(Asking { guid, config, .. }) => self.ip_question(guid, config, cx),
+            Some(asking) => self.ip_question(asking, cx),
             None => pane,
         };
         let table = if history {
@@ -1951,7 +2199,18 @@ impl NetKit {
             let profiles = self.network.profiles.clone();
             let rows = profiles
                 .iter()
-                .map(|p| ui::cells([p.name.clone(), format_config(&p.config), p.group.clone()]))
+                .map(|p| {
+                    let row =
+                        ui::cells([p.name.clone(), format_config(&p.config), p.group.clone()]);
+                    // 行のどこに重ねても、その設定で通信できる機器を出す
+                    match self.devices_in_range(p) {
+                        Some((title, lines)) => row
+                            .into_iter()
+                            .map(|cell| cell.tip(title.clone(), lines.clone()))
+                            .collect(),
+                        None => row,
+                    }
+                })
                 .collect();
             let row = profiles.iter().position(|p| Some(p.id) == active_profile);
             let click = ui::row_callback(cx, move |app, index, window, cx| {
@@ -1973,20 +2232,39 @@ impl NetKit {
             .child(
                 div()
                     .flex()
-                    .items_baseline()
-                    .gap_4()
+                    .flex_wrap()
+                    .items_end()
+                    .gap_2()
                     .child(
                         div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(title_now),
+                            .w(px(WIDTH_FIELD_MD))
+                            .child(ui::labeled("設定を変えるNIC", nic_picker)),
                     )
                     .child(
                         div()
-                            .text_size(px(TEXT_HEADING))
-                            .font_weight(FontWeight::BOLD)
-                            .child(addresses),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(HEIGHT_CONTROL))
+                            .child(
+                                div()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("現在の設定"),
+                            )
+                            .child(div().font_weight(FontWeight::BOLD).child(addresses))
+                            .child(method),
                     )
-                    .child(method),
+                    .child(
+                        ui::control("ip-return-dhcp", "DHCPに戻す")
+                            .disabled(
+                                !can_apply
+                                    || self.network.ip_asking.is_some()
+                                    || current_config
+                                        .as_ref()
+                                        .is_some_and(|c| c.dhcp && c.dns_auto),
+                            )
+                            .on_click(cx.listener(|app, _, window, cx| app.ask_dhcp(window, cx))),
+                    ),
             )
             .child(
                 div()
@@ -2041,6 +2319,52 @@ impl NetKit {
             )
     }
 
+    /// 固定IPの設定と同じ範囲にある、台帳の機器。列で切れる設定名を含む見出しと、機器名とIPアドレスの組を返す
+    fn devices_in_range(
+        &self,
+        profile: &Profile,
+    ) -> Option<(SharedString, Vec<(SharedString, SharedString)>)> {
+        let config = &profile.config;
+        if config.dhcp || config.addresses.is_empty() {
+            return None;
+        }
+        let ranges = config
+            .addresses
+            .iter()
+            .map(|a| {
+                let first = Ipv4Addr::from(u32::from(a.ip) & addr::mask(a.prefix));
+                format!("{first}/{}", a.prefix)
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut devices = self
+            .devices
+            .ledger
+            .devices
+            .iter()
+            .filter_map(|device| Some((device.ip.parse::<Ipv4Addr>().ok()?, &device.name)))
+            .filter(|(ip, _)| {
+                config
+                    .addresses
+                    .iter()
+                    .any(|a| addr::same_subnet(a.ip, *ip, a.prefix))
+            })
+            .collect::<Vec<_>>();
+        devices.sort_by_key(|(ip, _)| *ip);
+        let title = if devices.is_empty() {
+            format!("{}　{ranges} の機器は台帳にありません", profile.name)
+        } else {
+            format!("{}　{ranges} の機器", profile.name)
+        };
+        let lines = devices
+            .into_iter()
+            .map(|(ip, name)| (name.clone().into(), ip.to_string().into()))
+            .collect();
+        Some((title.into(), lines))
+    }
+
     pub fn open_profile(&mut self, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) {
         self.fill_ip(&profile.config, Some(profile), window, cx);
     }
@@ -2064,9 +2388,9 @@ impl NetKit {
         let untouched = net
             .ip_base
             .as_ref()
-            .is_none_or(|base| *base == net.ip_input(cx));
+            .is_none_or(|base| base.same_values(&net.ip_input(cx)));
         if let Some(config) = config.filter(|_| untouched) {
-            let form = ip_form(&config, None);
+            let form = ip_form(&config, None, self.network.ip_masks);
             self.network.ip_base = Some(form.clone());
             self.put_ip_form(form, window, cx);
         }
@@ -2081,7 +2405,7 @@ impl NetKit {
         if let Some(config) = nic.and_then(|nic| nic.config.clone()) {
             self.fill_ip(&config, None, window, cx);
             // 写した値は手で変えたものではないので、NICを替えたら入れ直す
-            self.network.ip_base = Some(ip_form(&config, None));
+            self.network.ip_base = Some(ip_form(&config, None, self.network.ip_masks));
         }
     }
 
@@ -2100,6 +2424,8 @@ impl NetKit {
             ui::focus_table(window, cx);
         }
         net.ip_fixed = form.fixed;
+        net.ip_masks = form.masks;
+        net.ip_device = form.device;
         net.active_profile = form.active;
         net.ip.put(IP_KEYS, form.values, window, cx);
         cx.notify();
@@ -2113,7 +2439,7 @@ impl NetKit {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.change_ip_form(ip_form(config, profile), window, cx);
+        self.change_ip_form(ip_form(config, profile, self.network.ip_masks), window, cx);
     }
 
     fn change_ip_form(&mut self, after: IpForm, window: &mut Window, cx: &mut Context<Self>) {
@@ -2128,8 +2454,13 @@ impl NetKit {
         self.put_ip_form(after, window, cx);
     }
 
-    fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let config = match read_config(&self.network.ip, !self.network.ip_fixed, cx) {
+    fn save_profile(&mut self, create: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let config = match read_config(
+            &self.network.ip,
+            !self.network.ip_fixed,
+            self.network.ip_masks,
+            cx,
+        ) {
             Ok(c) => c,
             Err(error) => {
                 self.network.ip.focus_wrong(window, cx);
@@ -2142,11 +2473,26 @@ impl NetKit {
             fields.focus("name", window, cx);
             return self.status(Page::Ip, "設定名を入力してください", true, cx);
         }
-        let id = self.network.active_profile.unwrap_or(0);
+        let group: String = fields.get("group", cx).trim().into();
+        let same = |p: &Profile| p.name == name && p.group == group;
+        if create && self.network.profiles.iter().any(same) {
+            fields.focus("name", window, cx);
+            return self.status(
+                Page::Ip,
+                "同じ設備に同じ名前の設定があります。設定名を変えてください",
+                true,
+                cx,
+            );
+        }
+        let id = if create {
+            0
+        } else {
+            self.network.active_profile.unwrap_or(0)
+        };
         let profile = Profile {
             id,
             name,
-            group: fields.get("group", cx).trim().into(),
+            group,
             config,
         };
         self.put_profile(id, Some(profile), None, window, cx);
@@ -2160,7 +2506,33 @@ impl NetKit {
 
     /// 登録した設定の編集を1つ戻す、またはやり直す
     pub fn step_profile(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.network.applying {
+            return;
+        }
         match self.network.ip_steps.peek(back) {
+            Some((_, Some(IpItem::Applied(Applied { guid, config })))) => {
+                if !self.nics.iter().any(|nic| nic.guid == guid) {
+                    return self.status(
+                        Page::Ip,
+                        "設定を変えたNICが見つかりません。NICをつないでからやり直してください",
+                        true,
+                        cx,
+                    );
+                }
+                // 通信が止まるので、戻すときも変更前と変更後を確かめる
+                self.confirm_ip(
+                    Asking {
+                        guid,
+                        config,
+                        label: if back { "元に戻す" } else { "やり直す" }.into(),
+                        device: None,
+                        from_form: false,
+                        step: Some(back),
+                    },
+                    window,
+                    cx,
+                );
+            }
             Some((_, Some(IpItem::Form(form)))) => {
                 self.network.ip_steps.done(back);
                 self.put_ip_form(form, window, cx);
@@ -2222,7 +2594,11 @@ impl NetKit {
                 if step.is_some()
                     && let Some(profile) = &next
                 {
-                    app.put_ip_form(ip_form(&profile.config, Some(profile)), window, cx);
+                    app.put_ip_form(
+                        ip_form(&profile.config, Some(profile), app.network.ip_masks),
+                        window,
+                        cx,
+                    );
                 }
                 match step {
                     Some(back) => app.network.ip_steps.done(back),
@@ -2244,17 +2620,98 @@ impl NetKit {
             return;
         }
         let request = self.nic_required().and_then(|nic| {
-            read_config(&self.network.ip, !self.network.ip_fixed, cx).map(|config| (nic, config))
+            read_config(
+                &self.network.ip,
+                !self.network.ip_fixed,
+                self.network.ip_masks,
+                cx,
+            )
+            .map(|config| (nic, config))
         });
         match request {
             Ok((guid, config)) => {
-                self.network.ip_asking = Some(Asking {
+                let label = self.network.ip.get("name", cx).to_string();
+                let device = self
+                    .network
+                    .ip_device
+                    .as_ref()
+                    .filter(|(ip, _)| config.addresses.iter().any(|a| a.ip == *ip))
+                    .map(|(ip, name)| format!("{name}（{ip}）"));
+                self.confirm_ip(
+                    Asking {
+                        guid,
+                        config,
+                        label,
+                        device,
+                        from_form: true,
+                        step: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.network.ip.focus_wrong(window, cx);
+                self.error(Page::Ip, error, cx);
+            }
+        }
+    }
+
+    pub fn ask_dhcp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.network.applying {
+            return;
+        }
+        match self.nic_required() {
+            Ok(guid) => self.confirm_ip(
+                Asking {
                     guid,
-                    config,
-                    label: self.network.ip.get("name", cx).to_string(),
-                });
-                // 続けて Enter を押しても、適用されないようにする
-                self.ip_cancel.focus(window, cx);
+                    config: IpConfig {
+                        dhcp: true,
+                        addresses: vec![],
+                        gateways: vec![],
+                        dns_auto: true,
+                        dns: vec![],
+                    },
+                    label: "DHCPに戻す".into(),
+                    device: None,
+                    from_form: false,
+                    step: None,
+                },
+                window,
+                cx,
+            ),
+            Err(error) => self.error(Page::Ip, error, cx),
+        }
+    }
+
+    fn confirm_ip(&mut self, asking: Asking, window: &mut Window, cx: &mut Context<Self>) {
+        self.network.ip_asking = Some(asking);
+        // 続けて Enter を押しても、適用されないようにする
+        self.ip_cancel.focus(window, cx);
+        self.clear_status(Page::Ip, cx);
+    }
+
+    pub(crate) fn switch_ip_format(
+        &mut self,
+        masks: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut form = self.network.ip_input(cx);
+        if form.masks == masks {
+            return;
+        }
+        match read_addresses(&self.network.ip, form.masks, cx) {
+            Ok(addresses) => {
+                (form.values[0], form.values[5]) = format_addresses(&addresses, masks);
+                form.masks = masks;
+                self.change_ip_form(form, window, cx);
+                self.clear_status(Page::Ip, cx);
+            }
+            Err(_) if form.device.is_some() && form.values[0].ends_with('/') && masks => {
+                form.values[0].pop();
+                form.masks = true;
+                self.change_ip_form(form, window, cx);
                 self.clear_status(Page::Ip, cx);
             }
             Err(error) => {
@@ -2265,8 +2722,15 @@ impl NetKit {
     }
 
     /// 変える前と後を並べ、どのNICの何が変わるかを見せる
-    fn ip_question(&self, guid: &str, config: &IpConfig, cx: &mut Context<Self>) -> Stateful<Div> {
-        let nic = self.nics.iter().find(|n| n.guid == guid);
+    fn ip_question(&self, asking: &Asking, cx: &mut Context<Self>) -> Stateful<Div> {
+        let Asking {
+            guid,
+            config,
+            device,
+            step,
+            ..
+        } = asking;
+        let nic = self.nics.iter().find(|n| n.guid == *guid);
         let before = nic.and_then(|n| n.config.as_ref());
         let old = before.map(config_facts);
         let new = config_facts(config);
@@ -2289,12 +2753,22 @@ impl NetKit {
                         }),
                 )
         };
-        ui::pane("ip-question", "IP設定を適用しますか？", None, cx)
+        let title = match step {
+            Some(true) => "適用前のIP設定に戻しますか？",
+            Some(false) => "IP設定をもう一度適用しますか？",
+            None => "IP設定を適用しますか？",
+        };
+        ui::pane("ip-question", title, None, cx)
             .child(ui::fact(
                 "変更するNIC",
                 nic.map_or("不明".to_owned(), |n| n.name.clone()),
                 cx,
             ))
+            .when_some(device.as_deref(), |pane, device| {
+                pane.child(div().text_color(cx.theme().warning).child(format!(
+                    "{device} と同じIPです。同じネットワークでは重複します。"
+                )))
+            })
             .child(section("変更前", old.as_ref()))
             .child(section("変更後", Some(&new)))
             .child("適用する間、このNICの通信が止まります。")
@@ -2316,6 +2790,36 @@ impl NetKit {
             )
     }
 
+    /// NICに適用した変更を、Ctrl+Z で戻せるようにする
+    pub(crate) fn record_applied(
+        &mut self,
+        guid: &str,
+        before: IpConfig,
+        after: IpConfig,
+        step: Option<bool>,
+    ) {
+        let item = |config| {
+            IpItem::Applied(Applied {
+                guid: guid.to_owned(),
+                config,
+            })
+        };
+        let steps = &mut self.network.ip_steps;
+        match step {
+            // 適用している間に別の操作が積まれていたら、新しい変更として残す
+            Some(back)
+                if matches!(
+                    steps.peek(back),
+                    Some((_, Some(IpItem::Applied(applied))))
+                        if applied.guid == guid && applied.config == after
+                ) =>
+            {
+                steps.done(back)
+            }
+            _ => steps.push((Some(item(before)), Some(item(after)))),
+        }
+    }
+
     fn apply_ip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(asking) = self.network.ip_asking.take() else {
             return;
@@ -2324,11 +2828,16 @@ impl NetKit {
             guid,
             config,
             label,
+            from_form,
+            step,
+            ..
         } = asking;
         ui::focus_table(window, cx);
         if self.sample {
             return;
         }
+        let submitted = self.network.ip_input(cx);
+        let (guid_applied, applied) = (guid.clone(), config.clone());
         let store = self.backend.store.clone();
         self.network.applying = true;
         self.status(Page::Ip, "IP設定を適用中", false, cx);
@@ -2342,27 +2851,63 @@ impl NetKit {
                     .config
                     .ok_or_else(|| Error::invalid("現在のIP設定を読み取れません"))?;
                 crate::elevate::apply(&guid, &config)?;
-                store.add_ip_change(&guid, &nic.name, &label, &before, &config)?;
+                // ここから先の失敗では、適用した変更まで取り消せなくしない
+                let logged = store
+                    .add_ip_change(&guid, &nic.name, &label, &before, &config)
+                    .is_ok();
+                let mut list = os::nics();
                 for _ in 0..25 {
-                    let list = os::nics()?;
-                    if list.iter().find(|n| n.guid == guid).is_none_or(|n| {
-                        !n.up
-                            || (!n.addresses.is_empty()
-                                && n.addresses.iter().all(|a| a.state != "checking"))
+                    if list.as_ref().is_ok_and(|list| {
+                        list.iter().any(|n| {
+                            n.guid == guid
+                                && n.up
+                                && (n.addresses.is_empty()
+                                    || n.addresses.iter().any(|a| a.state == "checking"))
+                        })
                     }) {
-                        return Ok(list);
+                        std::thread::sleep(Duration::from_millis(200));
+                        list = os::nics();
+                    } else {
+                        break;
                     }
-                    std::thread::sleep(Duration::from_millis(200));
                 }
-                os::nics()
+                Ok((before, logged, list))
             },
-            |app, result, window, cx| {
+            move |app, result, window, cx| {
                 app.network.applying = false;
                 match result {
-                    Ok(list) => {
-                        app.replace_nics(list);
+                    Ok((before, logged, list)) => {
+                        let read = list.is_ok();
+                        if let Ok(list) = list {
+                            app.replace_nics(list);
+                        }
+                        app.record_applied(&guid_applied, before, applied, step);
+                        if from_form
+                            && app.nic.as_ref() == Some(&guid_applied)
+                            && app.network.ip_input(cx) == submitted
+                        {
+                            app.network.ip_base = Some(submitted);
+                        } else if read && app.nic.as_ref() == Some(&guid_applied) {
+                            // 欄を手で変えていなければ、新しい現在の設定に入れ直す
+                            app.start_ip_form(window, cx);
+                        }
                         app.load_profiles(window, cx);
-                        app.status(Page::Ip, "IP設定を適用しました", false, cx);
+                        let message = match step {
+                            Some(true) => "適用前のIP設定に戻しました",
+                            Some(false) => "IP設定をもう一度適用しました",
+                            None => "IP設定を適用しました。Ctrl+Z で元に戻せます",
+                        };
+                        let missing = match (logged, read) {
+                            (false, _) => "。変更の履歴には保存できませんでした",
+                            (_, false) => "。現在の設定は読み込めませんでした",
+                            _ => "",
+                        };
+                        app.status(
+                            Page::Ip,
+                            format!("{message}{missing}"),
+                            !missing.is_empty(),
+                            cx,
+                        );
                     }
                     Err(error) => app.error(Page::Ip, error, cx),
                 }
@@ -2483,6 +3028,17 @@ fn local(ms: i64, format: &str) -> String {
             .strftime(format)
             .to_string()
     })
+}
+
+/// 調べた条件。長い宛先が切れても残るよう、NICとポートを先に書く
+pub fn asked(page: Page, fields: &Fields, nic: &str, cx: &App) -> SharedString {
+    let value = |key| normalized(&fields.get(key, cx)).trim().to_owned();
+    let targets = value("targets");
+    match page {
+        Page::Ports => format!("{nic}　ポート {}　宛先 {targets}", value("ports")),
+        _ => format!("{nic}　{targets}"),
+    }
+    .into()
 }
 
 /// 宛先の欄を、カンマと空白で区切る
@@ -2651,25 +3207,48 @@ fn outage_cells(row: &Outage) -> ui::Cells {
     ]
 }
 
-fn ip_form(config: &IpConfig, profile: Option<&Profile>) -> IpForm {
-    let addresses = config
-        .addresses
+fn format_addresses(addresses: &[Cidr], masks: bool) -> (String, String) {
+    let addresses_text = addresses
         .iter()
-        .map(|a| format!("{}/{}", a.ip, a.prefix))
+        .map(|a| {
+            if masks {
+                a.ip.to_string()
+            } else {
+                format!("{}/{}", a.ip, a.prefix)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
+    let masks_text = if masks {
+        join_ips(
+            &addresses
+                .iter()
+                .map(|a| addr::mask_addr(a.prefix))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        String::new()
+    };
+    (addresses_text, masks_text)
+}
+
+fn ip_form(config: &IpConfig, profile: Option<&Profile>, masks: bool) -> IpForm {
+    let (addresses, masks_text) = format_addresses(&config.addresses, masks);
     let dns = if config.dns_auto {
         String::new()
     } else {
         join_ips(&config.dns)
     };
     IpForm {
+        masks,
+        device: None,
         values: [
             addresses,
             join_ips(&config.gateways),
             dns,
             profile.map_or(String::new(), |p| p.name.clone()),
             profile.map_or(String::new(), |p| p.group.clone()),
+            masks_text,
         ],
         fixed: !config.dhcp,
         active: profile.map(|p| p.id),
@@ -2696,7 +3275,14 @@ fn format_config(config: &IpConfig) -> String {
     }
 }
 
-fn read_config(fields: &Fields, dhcp: bool, cx: &App) -> Result<IpConfig> {
+fn read_addresses(fields: &Fields, masks: bool, cx: &App) -> Result<Vec<Cidr>> {
+    let addresses = normalized(&fields.get("addresses", cx));
+    let mask_text = masks.then(|| normalized(&fields.get("masks", cx)));
+    netkit_core::ipconfig::parse_addresses(&addresses, mask_text.as_deref())
+        .map_err(|(key, message)| fields.wrong(key, message))
+}
+
+fn read_config(fields: &Fields, dhcp: bool, masks: bool, cx: &App) -> Result<IpConfig> {
     let parse_ips = |key, label| -> Result<Vec<Ipv4Addr>> {
         normalized(&fields.get(key, cx))
             .split(|c: char| c.is_whitespace() || c == ',')
@@ -2711,23 +3297,7 @@ fn read_config(fields: &Fields, dhcp: bool, cx: &App) -> Result<IpConfig> {
     let addresses = if dhcp {
         Vec::new()
     } else {
-        normalized(&fields.get("addresses", cx))
-            .split(|c: char| c.is_whitespace() || c == ',')
-            .filter(|w| !w.is_empty())
-            .map(|w| {
-                let invalid = || {
-                    fields.wrong(
-                        "addresses",
-                        "IPアドレスは 192.168.1.10/24 の形で入力してください",
-                    )
-                };
-                let (ip, prefix) = w.split_once('/').ok_or_else(invalid)?;
-                Ok(Cidr {
-                    ip: ip.parse().map_err(|_| invalid())?,
-                    prefix: prefix.parse().map_err(|_| invalid())?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?
+        read_addresses(fields, masks, cx)?
     };
     let dns = parse_ips("dns", "DNS")?;
     let config = IpConfig {
@@ -2763,7 +3333,32 @@ fn read_config(fields: &Fields, dhcp: bool, cx: &App) -> Result<IpConfig> {
 
 #[cfg(test)]
 mod tests {
-    use super::toggle_targets;
+    use super::{Cidr, IpConfig, Ipv4Addr, ip_form, toggle_targets};
+    #[test]
+    fn changing_the_notation_keeps_the_same_values() {
+        let config = IpConfig {
+            dhcp: false,
+            addresses: vec![Cidr {
+                ip: Ipv4Addr::new(192, 168, 3, 100),
+                prefix: 24,
+            }],
+            gateways: vec![],
+            dns_auto: true,
+            dns: vec![],
+        };
+        let (cidr, mask) = (ip_form(&config, None, false), ip_form(&config, None, true));
+        assert!(cidr != mask && cidr.same_values(&mask));
+        let mut other = mask.clone();
+        other.values[5] = "255.255.0.0".into();
+        assert!(!cidr.same_values(&other));
+        // DHCPではIPアドレスが空でも、表記だけの違いは同じ値とみなす
+        let dhcp = IpConfig {
+            dhcp: true,
+            addresses: vec![],
+            ..config
+        };
+        assert!(ip_form(&dhcp, None, false).same_values(&ip_form(&dhcp, None, true)));
+    }
 
     #[test]
     fn choosing_from_the_ledger_edits_the_targets() {

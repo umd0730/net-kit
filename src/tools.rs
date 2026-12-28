@@ -8,15 +8,24 @@ use crate::{
     ui,
 };
 use gpui::{prelude::*, *};
-use gpui_component::{ActiveTheme, Disableable};
+use gpui_component::{
+    ActiveTheme, Disableable, IndexPath, WindowExt,
+    dialog::DialogEntrance,
+    searchable_list::{
+        SearchableListChange, SearchableListDelegate, SearchableListItem, SearchableVec,
+    },
+    select::{SelectEvent, SelectState},
+};
 use netkit_core::{
     Result, addr,
-    capture::{self, Filter, Session},
+    capture::{self, Filter, PacketKind, Session},
     comm::{Event, Spec},
-    now_ms, os, pcap,
+    now_ms, os,
+    packet::{Proto, SERVICES, service},
+    pcap,
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::SocketAddr,
     rc::Rc,
     sync::Arc,
@@ -40,8 +49,11 @@ pub struct Tools {
     to_latest: bool,
     total: usize,
     reading: bool,
+    /// 絞り込みの条件を変えてから、件数がまだ出ていないか
+    counting: bool,
     promiscuous: bool,
-    proto: &'static str,
+    capture_selects: Option<CaptureSelects>,
+    detail_request: Option<usize>,
     pub comm_fields: Fields,
     pub session_id: u32,
     comm_alive: bool,
@@ -61,7 +73,7 @@ pub struct Tools {
     pub comm_count: usize,
     pub comm_omitted: usize,
     pub mode: Mode,
-    hex: bool,
+    format: DataFormat,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -70,6 +82,160 @@ pub enum Mode {
     Client,
     Server,
     Udp,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DataFormat {
+    #[default]
+    Utf8,
+    Ascii,
+    Hex,
+    Bin,
+}
+
+struct CaptureSelects {
+    protocol: Entity<SelectState<SearchableVec<FilterChoice<&'static str>>>>,
+    kind: Entity<SelectState<KindChoices>>,
+    _subscriptions: [Subscription; 2],
+}
+
+#[derive(Clone)]
+struct FilterChoice<T> {
+    label: SharedString,
+    value: T,
+}
+
+impl<T: Clone + PartialEq> SearchableListItem for FilterChoice<T> {
+    type Value = T;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &T {
+        &self.value
+    }
+}
+
+struct KindChoices {
+    all: Vec<FilterChoice<PacketKind>>,
+    matched: SearchableVec<FilterChoice<PacketKind>>,
+    selected_port: Option<u16>,
+}
+
+impl KindChoices {
+    fn new() -> Self {
+        let mut names = BTreeMap::<_, Vec<_>>::new();
+        for &(port, name) in SERVICES {
+            names.entry(name).or_default().push(port.to_string());
+        }
+        for label in [
+            "ARP",
+            "ICMP",
+            "ICMPv6",
+            "TCP",
+            "UDP",
+            "IPv4",
+            "IPv6",
+            "PROFINET",
+            "EtherCAT",
+            "CC-Link IE",
+            "LLDP",
+            "LLC",
+            "IGMP",
+            "その他",
+        ] {
+            names.entry(label).or_default();
+        }
+        let all = std::iter::once(FilterChoice {
+            label: "すべて".into(),
+            value: PacketKind::All,
+        })
+        .chain(names.into_iter().map(|(name, ports)| FilterChoice {
+            label: if ports.is_empty() {
+                name.into()
+            } else {
+                format!("{name}（{}）", ports.join(", ")).into()
+            },
+            value: PacketKind::Label(name.into()),
+        }))
+        .collect::<Vec<_>>();
+        Self {
+            matched: SearchableVec::new(all.clone()),
+            all,
+            selected_port: None,
+        }
+    }
+}
+
+impl SearchableListDelegate for KindChoices {
+    type Item = FilterChoice<PacketKind>;
+
+    fn items_count(&self, section: usize) -> usize {
+        self.matched.items_count(section)
+    }
+
+    fn item(&self, path: IndexPath) -> Option<&Self::Item> {
+        self.matched.item(path)
+    }
+
+    fn position<T: PartialEq>(&self, value: &T) -> Option<IndexPath>
+    where
+        Self::Item: SearchableListItem<Value = T>,
+    {
+        self.matched.position(value)
+    }
+
+    fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
+        let query = normalized(query);
+        let query = query.trim();
+        let port = if query.is_empty() {
+            self.selected_port
+        } else {
+            query.parse().ok()
+        };
+        let mut matched = self
+            .all
+            .iter()
+            .filter(|item| item.matches(query))
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some(port) = port {
+            matched.insert(
+                usize::from(query.is_empty()),
+                FilterChoice {
+                    label: match service(port) {
+                        Some(name) => format!("ポート {port}（{name}）").into(),
+                        None => format!("ポート {port}").into(),
+                    },
+                    value: PacketKind::Port(port),
+                },
+            );
+        }
+        self.matched = SearchableVec::new(matched);
+        Task::ready(())
+    }
+
+    fn on_will_change(
+        &mut self,
+        selection: &mut Vec<(IndexPath, Self::Item)>,
+        changes: &[SearchableListChange],
+    ) {
+        // 変更前の番号は検索前の一覧に属する。検索後の番号は選んだ候補にだけ使う。
+        selection.clear();
+        if let Some((index, item)) = changes.iter().find_map(|change| match change {
+            SearchableListChange::Select { index } => {
+                self.item(*index).cloned().map(|item| (*index, item))
+            }
+            _ => None,
+        }) {
+            self.selected_port = match item.value {
+                PacketKind::Port(port) => Some(port),
+                _ => None,
+            };
+            selection.push((index, item));
+        }
+    }
 }
 
 /// 送り先の欄に入れると、接続中の相手すべてへ送る
@@ -109,15 +275,31 @@ fn spaced(hex: &str) -> String {
 }
 
 impl Log {
-    fn data(&self, hex: bool, limit: usize) -> String {
+    fn data(&self, format: DataFormat, limit: usize) -> String {
         let Some(data) = &self.data else {
             return String::new();
         };
         let shown = data.get(..data.len().min(limit)).unwrap_or_default();
-        let mut text = if hex {
-            spaced(shown)
-        } else {
-            show_text(&crate::elevate::unhex(shown).unwrap_or_default())
+        let mut text = match format {
+            DataFormat::Hex => spaced(shown),
+            DataFormat::Utf8 => show_text(&crate::elevate::unhex(shown).unwrap_or_default()),
+            DataFormat::Ascii => crate::elevate::unhex(shown)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|byte| {
+                    if byte.is_ascii() {
+                        show_text(&[byte])
+                    } else {
+                        format!("<0x{byte:02X}>")
+                    }
+                })
+                .collect(),
+            DataFormat::Bin => crate::elevate::unhex(shown)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|byte| format!("{byte:08b}"))
+                .collect::<Vec<_>>()
+                .join(" "),
         };
         if data.len() > limit {
             text.push('…');
@@ -126,8 +308,8 @@ impl Log {
     }
 
     /// limit は、データを何桁まで出すか
-    fn cells(&self, hex: bool, limit: usize, time: fn(i64) -> String) -> ui::Cells {
-        let data = self.data(hex, limit);
+    fn cells(&self, format: DataFormat, limit: usize, time: fn(i64) -> String) -> ui::Cells {
+        let data = self.data(format, limit);
         let tone = match self.kind {
             "失敗" => ui::Tone::Bad,
             "送信" | "受信" => ui::Tone::Plain,
@@ -147,7 +329,7 @@ const PACKETS: &[ui::Col] = &[
     ui::col("時刻", 0.4, 112.),
     ui::col("送信元", 0.8, 120.),
     ui::col("宛先", 0.8, 120.),
-    ui::col("種類", 0.4, 88.),
+    ui::col("種類", 0.4, 120.),
     ui::col("概要", 2.4, 160.),
     ui::col("バイト", 0.2, 72.).right(),
 ];
@@ -155,9 +337,9 @@ const PACKETS: &[ui::Col] = &[
 const PACKETS_NARROW: &[ui::Col] = &[
     ui::col("送信元", 0.1, 120.),
     ui::col("宛先", 0.1, 120.),
-    ui::col("種類", 0.1, 88.),
+    ui::col("種類", 0.1, 128.),
     ui::col("時刻", 0.1, 104.),
-    ui::col("概要", 2.4, 160.),
+    ui::col("概要", 2.4, 144.),
     ui::col("バイト", 0.2, 72.).right(),
 ];
 const LOG: &[ui::Col] = &[
@@ -165,6 +347,13 @@ const LOG: &[ui::Col] = &[
     ui::col("操作", 0.2, 64.),
     ui::col("データ", 4., 176.),
     ui::col("相手", 0.6, 168.),
+];
+// 詳細を開いても、どの相手との通信かを見分けられるようにする
+const LOG_WIDE: &[ui::Col] = &[
+    ui::col("時刻", 0.2, 112.),
+    ui::col("操作", 0.2, 64.),
+    ui::col("相手", 0.6, 168.),
+    ui::col("データ", 4., 176.),
 ];
 
 const CONTROLS: [&str; 32] = [
@@ -341,6 +530,79 @@ impl Tools {
 }
 
 impl NetKit {
+    fn setup_capture_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tools.capture_selects.is_some() {
+            return;
+        }
+        let protocols = [
+            ("", "すべて"),
+            ("arp", "ARP"),
+            ("icmp", "ICMP / ICMPv6"),
+            ("tcp", "TCP"),
+            ("udp", "UDP"),
+            ("other", "その他"),
+        ];
+        let protocol = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(
+                    protocols
+                        .map(|(value, label)| FilterChoice {
+                            label: label.into(),
+                            value,
+                        })
+                        .to_vec(),
+                ),
+                Some(IndexPath::default()),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let kind = cx.new(|cx| {
+            SelectState::new(KindChoices::new(), Some(IndexPath::default()), window, cx)
+                .searchable(true)
+        });
+        let protocol_subscription = cx.subscribe_in(
+            &protocol,
+            window,
+            |app, _, _: &SelectEvent<_>, window, cx| {
+                app.apply_filter(window, cx);
+            },
+        );
+        let kind_subscription =
+            cx.subscribe_in(&kind, window, |app, _, _: &SelectEvent<_>, window, cx| {
+                app.apply_filter(window, cx);
+            });
+        self.tools.capture_selects = Some(CaptureSelects {
+            protocol,
+            kind,
+            _subscriptions: [protocol_subscription, kind_subscription],
+        });
+    }
+
+    #[cfg(feature = "review")]
+    pub fn show_capture_picker(&self, protocol: bool, window: &Window, cx: &Context<Self>) {
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            executor.timer(std::time::Duration::from_millis(250)).await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                let selects = app.tools.capture_selects.as_ref().unwrap();
+                let focus = if protocol {
+                    selects.protocol.read(cx).focus_handle(cx)
+                } else {
+                    selects.kind.read(cx).focus_handle(cx)
+                };
+                focus.focus(window, cx);
+                focus.dispatch_action(
+                    cx.build_action("ui::SelectDown", None).unwrap().as_ref(),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     fn capture_filter(&self, cx: &App) -> Result<Filter> {
         let fields = &self.tools.capture_fields;
         let hosts = normalized(&fields.get("hosts", cx));
@@ -356,7 +618,20 @@ impl NetKit {
             } else {
                 addr::parse_ports(&ports).map_err(|error| fields.wrong("ports", error.message))?
             },
-            proto: self.tools.proto.into(),
+            proto: self
+                .tools
+                .capture_selects
+                .as_ref()
+                .and_then(|selects| selects.protocol.read(cx).selected_value().copied())
+                .unwrap_or("")
+                .into(),
+            kind: self
+                .tools
+                .capture_selects
+                .as_ref()
+                .and_then(|selects| selects.kind.read(cx).selected_value())
+                .cloned()
+                .unwrap_or_default(),
         })
     }
 
@@ -371,6 +646,7 @@ impl NetKit {
         } else if self.tools.follow && !ui::at_end("packets", cx) {
             self.tools.follow = false;
         }
+        self.setup_capture_selects(window, cx);
         let tools = &mut self.tools;
         let status = tools
             .capture
@@ -382,8 +658,10 @@ impl NetKit {
         let starting = tools.starting_capture;
         let offset = tools.offset;
         let total = tools.total;
+        let counting = tools.counting;
         let follow = tools.follow;
-        let (promiscuous, proto) = (tools.promiscuous, tools.proto);
+        let promiscuous = tools.promiscuous;
+        let selects = tools.capture_selects.as_ref().unwrap();
         let inputs = ui::bar()
             .child(tools.capture_fields.field(
                 "hosts",
@@ -416,25 +694,19 @@ impl NetKit {
             .child(ui::on_enter(inputs, cx, |app, window, cx| {
                 app.apply_filter(window, cx)
             }))
-            .child(ui::labeled(
+            .child(ui::search_select(
+                "cap-proto",
                 "表示するプロトコル",
-                ui::choice(
-                    "cap-proto",
-                    &[
-                        ("", "すべて"),
-                        ("arp", "ARP"),
-                        ("icmp", "ICMP"),
-                        ("tcp", "TCP"),
-                        ("udp", "UDP"),
-                    ],
-                    proto,
-                    true,
-                    cx,
-                    |app, proto, window, cx| {
-                        app.tools.proto = proto;
-                        app.apply_filter(window, cx);
-                    },
-                ),
+                "プロトコル名",
+                WIDTH_FIELD_SM,
+                &selects.protocol,
+            ))
+            .child(ui::search_select(
+                "cap-kind",
+                "表示する種類",
+                "種類名またはポート番号",
+                WIDTH_FIELD_MD,
+                &selects.kind,
             ))
             .child(
                 ui::control("capture-filter", "絞り込む")
@@ -466,10 +738,12 @@ impl NetKit {
             .child(
                 ui::control(
                     "capture-save",
-                    if have_session && filtered {
-                        format!("絞り込んだ{}件をPCAPに保存", ui::grouped(total))
-                    } else {
+                    if !filtered {
                         "PCAPに保存".into()
+                    } else if counting {
+                        "絞り込んだパケットをPCAPに保存".into()
+                    } else {
+                        format!("絞り込んだ{}件をPCAPに保存", ui::grouped(total))
                     },
                 )
                 .disabled(!have_session || status.packets == 0 || filtered && total == 0)
@@ -482,37 +756,47 @@ impl NetKit {
             );
         }
         let muted = cx.theme().muted_foreground;
-        // audit-ignore: ボタンと件数を1行に並べられる、ウィンドウの幅
-        let narrow = window.viewport_size().width < px(1440.);
-        let state = if status.running {
+        let state = if starting {
+            "準備中"
+        } else if status.running {
             "取得中"
         } else if have_session {
             "停止"
         } else {
             "待機中"
         };
-        let stats = div()
-            .flex()
-            .flex_none()
-            .overflow_hidden()
-            .items_center()
-            .gap_4()
-            .h(px(HEIGHT_CONTROL))
-            .child(div().font_weight(FontWeight::BOLD).child(state))
-            .when(have_session, |line| {
-                line.child(format!("取得 {}件", ui::grouped(status.packets)))
-                    .when(filtered, |line| {
-                        line.child(format!("絞り込み後 {}件", ui::grouped(total)))
-                    })
-            })
-            .when(status.dropped > 0, |line| {
-                line.child(
-                    div()
-                        .text_color(cx.theme().danger)
-                        .child(format!("取りこぼし {}件", ui::grouped(status.dropped))),
-                )
-            })
-            .children(status.ended);
+        let stats = ui::summary(
+            [
+                ("状態", state.into()),
+                ("取得", format!("{}件", ui::grouped(status.packets)).into()),
+                (
+                    "表示",
+                    if counting {
+                        "集計中".into()
+                    } else {
+                        format!("{}件", ui::grouped(total)).into()
+                    },
+                ),
+                (
+                    "取りこぼし",
+                    ui::toned(
+                        format!("{}件", ui::grouped(status.dropped)),
+                        if status.dropped > 0 {
+                            ui::Tone::Bad
+                        } else {
+                            ui::Tone::Plain
+                        },
+                    ),
+                ),
+            ],
+            cx,
+        );
+        let marks = self
+            .tools
+            .capture_rows
+            .iter()
+            .map(|row| ui::packet_mark(row.proto, cx))
+            .collect();
         // 番号の列まで出すと、詳細を開いたときに宛先が入らない幅
         let slim = ui::cramped(PACKETS, 5, window);
         let rows = self
@@ -525,7 +809,11 @@ impl NetKit {
                     clock(row.at / 1000),
                     row.src.clone(),
                     row.dst.clone(),
-                    row.label.into(),
+                    match row.proto {
+                        Proto::Tcp if row.label != "TCP" => format!("TCP / {}", row.label),
+                        Proto::Udp if row.label != "UDP" => format!("UDP / {}", row.label),
+                        _ => row.label.into(),
+                    },
                     row.info.clone(),
                     row.len.to_string(),
                 ]);
@@ -559,7 +847,7 @@ impl NetKit {
                 ui::pane(
                     "packet-detail",
                     format!("{}番のパケット", detail.row.no),
-                    ui::close("close-detail", cx, |app, _, _| app.tools.detail = None),
+                    ui::close("close-detail", cx, |app, _, _| app.close_packet_detail()),
                     cx,
                 )
                 .child(ui::fact("日時", moment(detail.row.at / 1000), cx))
@@ -607,6 +895,7 @@ impl NetKit {
             Rc::new(rows),
         )
         .keys(keys)
+        .row_marks(marks)
         .click(click)
         // 矢印で読み始めたときも、新しいパケットへの移動を止める
         .moved(ui::row_callback(cx, |app, _, _, cx| {
@@ -615,7 +904,9 @@ impl NetKit {
         }))
         .selected(selected)
         .pane(detail.is_some())
-        .empty(if have_session && status.packets > 0 {
+        .empty(if counting {
+            "絞り込んでいます"
+        } else if have_session && status.packets > 0 {
             "絞り込みに当てはまるパケットはありません"
         } else if have_session {
             "パケットを待っています"
@@ -633,15 +924,8 @@ impl NetKit {
             .flex_col()
             .gap_3()
             .child(filters)
-            // 件数が増えても折り返しが変わらず、表が動かないようにする
-            .child(
-                div()
-                    .flex()
-                    .when(narrow, |line| line.flex_col().gap_3())
-                    .when(!narrow, |line| line.items_center().gap_4())
-                    .child(actions)
-                    .child(stats),
-            )
+            .child(actions)
+            .child(stats)
             .child(
                 div()
                     .flex()
@@ -730,7 +1014,7 @@ impl NetKit {
     }
 
     /// 取得中か取得した結果があれば、入力した条件で絞り込む。なければ、次の取得で使う
-    fn apply_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tools.capture.is_none() {
             return;
         }
@@ -738,7 +1022,10 @@ impl NetKit {
             Ok(filter) => {
                 if self.tools.filter != filter {
                     // 絞り込みに当てはまらないパケットの詳細を残さない
-                    self.tools.detail = None;
+                    self.close_packet_detail();
+                    self.tools.capture_rows.clear();
+                    self.tools.total = 0;
+                    self.tools.counting = true;
                 }
                 self.tools.filter = filter;
                 self.tools.offset = 0;
@@ -834,6 +1121,7 @@ impl NetKit {
                     app.refresh_capture(window, cx);
                     return;
                 }
+                tools.counting = false;
                 match result {
                     Ok((offset, page)) => {
                         tools.offset = offset;
@@ -846,22 +1134,24 @@ impl NetKit {
         );
     }
 
-    pub fn capture_detail(&self, packet: usize, window: &Window, cx: &Context<Self>) {
+    pub fn capture_detail(&mut self, packet: usize, window: &Window, cx: &Context<Self>) {
         let Some(session) = self.tools.capture.clone() else {
             return;
         };
         let current = session.clone();
+        self.tools.detail_request = Some(packet);
         self.background(
             Page::Capture,
             window,
             cx,
             move || session.detail(packet),
             move |app, result, _, cx| {
-                if !app
-                    .tools
-                    .capture
-                    .as_ref()
-                    .is_some_and(|session| Arc::ptr_eq(session, &current))
+                if app.tools.detail_request != Some(packet)
+                    || !app
+                        .tools
+                        .capture
+                        .as_ref()
+                        .is_some_and(|session| Arc::ptr_eq(session, &current))
                 {
                     return;
                 }
@@ -871,6 +1161,11 @@ impl NetKit {
                 }
             },
         );
+    }
+
+    pub fn close_packet_detail(&mut self) {
+        self.tools.detail = None;
+        self.tools.detail_request = None;
     }
 
     fn close_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -901,8 +1196,9 @@ impl NetKit {
         if let Some(session) = self.tools.capture.take() {
             session.stop();
         }
+        self.tools.counting = false;
         self.tools.capture_rows.clear();
-        self.tools.detail = None;
+        self.close_packet_detail();
         self.tools.total = 0;
         self.tools.offset = 0;
         self.tools.follow = false;
@@ -953,35 +1249,93 @@ impl NetKit {
         .detach();
     }
 
-    fn restart_elevated(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.backend.monitor.running() != 0
+    pub fn restart_elevated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing || window.has_active_dialog(cx) || !self.can_restart_elevated(cx) {
+            return;
+        }
+        if self.has_drafts(cx) {
+            self.confirm_restart_elevated(window, cx);
+        } else {
+            self.launch_elevated(window, cx);
+        }
+    }
+
+    pub fn confirm_restart_elevated(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let app = app.clone();
+            dialog
+                .title("管理者として開き直しますか？")
+                .child("保存していない入力は消えます。")
+                .entrance(DialogEntrance::None)
+                .overlay_closable(false)
+                .close_button(false)
+                .on_ok(|_, _, _| false)
+                .footer(
+                    ui::bar()
+                        .child(
+                            ui::control("restart-cancel", "キャンセル")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(ui::primary("restart-confirm", "開き直す").on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                _ = app.update(cx, |app, cx| {
+                                    if app.can_restart_elevated(cx) {
+                                        app.launch_elevated(window, cx);
+                                    }
+                                });
+                            },
+                        )),
+                )
+        });
+    }
+
+    fn can_restart_elevated(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.devices.saving
+            || self.network.busy()
+            || self.tools.starting_capture
+            || self.tools.comm_opening
+            || self.backend.monitor.running() != 0
             || self.backend.comm.running() != 0
             || self.network.has_runs()
             || self.tools.capture.is_some()
         {
             self.status(
-                Page::Capture,
-                "監視、調査、通信、取得結果を閉じてから開き直してください",
+                self.page,
+                "実行中の処理を止め、取得結果を閉じてから開き直してください",
                 true,
                 cx,
             );
+            return false;
+        }
+        true
+    }
+
+    fn launch_elevated(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.sample {
             return;
         }
+        let page = self.page;
         let args = [
             "--restarted".into(),
             std::process::id().to_string(),
             self.backend.dir.display().to_string(),
         ];
+        self.closing = true;
         self.background(
-            Page::Capture,
+            page,
             window,
             cx,
             move || os::restart_elevated(&args),
-            |app, result, window, cx| match result {
+            move |app, result, window, cx| match result {
                 Ok(()) => {
                     window.remove_window();
                 }
-                Err(error) => app.error(Page::Capture, error, cx),
+                Err(error) => {
+                    app.closing = false;
+                    app.error(page, error, cx);
+                }
             },
         );
     }
@@ -991,7 +1345,7 @@ impl NetKit {
         let mode = tools.mode;
         let connected = tools.comm_alive;
         let busy = connected || tools.comm_opening;
-        let hex = tools.hex;
+        let format = tools.format;
         let start = match mode {
             Mode::Client => "接続を開始",
             Mode::Server => "待ち受けを開始",
@@ -1104,10 +1458,10 @@ impl NetKit {
         let tools = &mut self.tools;
         outgoing = outgoing.child(tools.comm_fields.field(
             "data",
-            if hex {
-                "送るデータ（例 02 30 31 03）"
-            } else {
-                "送るデータ（例 <STX>READ<ETX>）"
+            match format {
+                DataFormat::Utf8 | DataFormat::Ascii => "送るデータ（例 <STX>READ<ETX>）",
+                DataFormat::Hex => "送るデータ（例 02 30 31 03）",
+                DataFormat::Bin => "送るデータ（例 00000010 00110000）",
             },
             "",
             WIDTH_FIELD_LG,
@@ -1120,11 +1474,16 @@ impl NetKit {
             }))
             .child(ui::choice(
                 "comm-format",
-                &[(false, "文字"), (true, "16進数")],
-                hex,
+                &[
+                    (DataFormat::Utf8, "UTF-8"),
+                    (DataFormat::Ascii, "ASCII"),
+                    (DataFormat::Hex, "HEX"),
+                    (DataFormat::Bin, "BIN"),
+                ],
+                format,
                 true,
                 cx,
-                |app, hex, _, _| app.tools.hex = hex,
+                |app, format, _, _| app.tools.format = format,
             ))
             .child(
                 ui::primary("comm-send", "送信")
@@ -1143,11 +1502,18 @@ impl NetKit {
             app.tools.open_log = Some(first + row);
             cx.notify();
         });
+        let slim = ui::cramped(LOG_WIDE, 4, window);
         let rows = Rc::new(
             self.tools
                 .comm_log
                 .iter()
-                .map(|log| log.cells(hex, 512, clock))
+                .map(|log| {
+                    let mut cells = log.cells(format, 512, clock);
+                    if !slim {
+                        cells.swap(2, 3);
+                    }
+                    cells
+                })
                 .collect::<Vec<_>>(),
         );
         div()
@@ -1198,12 +1564,12 @@ impl NetKit {
                         ui::control("comm-export", "記録をCSVに保存")
                             .disabled(rows.is_empty())
                             .on_click(cx.listener(|app, _, window, cx| {
-                                let hex = app.tools.hex;
+                                let format = app.tools.format;
                                 let rows = std::iter::once(
                                     LOG.iter().map(|col| col.name.to_owned()).collect(),
                                 )
                                 .chain(app.tools.comm_log.iter().map(|log| {
-                                    log.cells(hex, usize::MAX, moment)
+                                    log.cells(format, usize::MAX, moment)
                                         .iter()
                                         .map(ToString::to_string)
                                         .collect()
@@ -1219,7 +1585,7 @@ impl NetKit {
                     .flex_1()
                     .min_h_0()
                     .child(
-                        ui::table("comm-log", LOG, rows)
+                        ui::table("comm-log", if slim { LOG } else { LOG_WIDE }, rows)
                             .keys(keys)
                             .click(open)
                             .selected(selected)
@@ -1292,12 +1658,12 @@ impl NetKit {
 
     /// 1つの記録の、途中で切らないデータ
     fn log_detail(&self, log: &Log, cx: &mut Context<Self>) -> Stateful<Div> {
-        let hex = self.tools.hex;
-        let data = log.data(hex, usize::MAX);
+        let format = self.tools.format;
+        let data = log.data(format, usize::MAX);
         let size = log.data.as_ref().map_or(0, |data| data.len() / 2);
         let scroll = ui::list_scroll("comm-data", cx);
         let lines = Rc::new(match &log.data {
-            Some(data) if hex => data
+            Some(data) if format == DataFormat::Hex => data
                 .as_bytes()
                 .chunks(16)
                 .map(|line| spaced(&String::from_utf8_lossy(line)))
@@ -1420,18 +1786,33 @@ impl NetKit {
         }
         let input = &self.tools.comm_fields;
         let text = input.get("data", cx);
-        let data = if self.tools.hex {
-            let cleaned = text
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect::<String>();
-            let Some(bytes) = crate::elevate::unhex(&cleaned) else {
-                input.focus("data", window, cx);
-                return self.status(Page::Comm, "16進数を2桁ずつ入力してください", true, cx);
-            };
-            bytes
-        } else {
-            read_text(&text)
+        let data = match self.tools.format {
+            DataFormat::Utf8 => read_text(&text),
+            DataFormat::Ascii => {
+                if !text.is_ascii() {
+                    input.focus("data", window, cx);
+                    return self.status(
+                        Page::Comm,
+                        "ASCIIの文字か <0xA0> の形で入力してください",
+                        true,
+                        cx,
+                    );
+                }
+                read_text(&text)
+            }
+            format => {
+                let (radix, message) = match format {
+                    DataFormat::Hex => (16, "16進数を2桁ずつ入力してください"),
+                    _ => (2, "2進数を8桁ずつ入力してください"),
+                };
+                match netkit_core::comm::parse_bytes(&normalized(&text), radix) {
+                    Some(data) => data,
+                    None => {
+                        input.focus("data", window, cx);
+                        return self.status(Page::Comm, message, true, cx);
+                    }
+                }
+            }
         };
         let peer = normalized(&input.get("peer", cx)).trim().to_owned();
         let peers = &self.tools.peers;
@@ -1479,7 +1860,7 @@ impl NetKit {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOG_ROWS, Mode, Tools, read_text, show_text, wrapped};
+    use super::{DataFormat, LOG_ROWS, Mode, Tools, read_text, show_text, wrapped};
     use crate::comm_events::CommEvents;
     use netkit_core::comm::Event;
 
@@ -1508,8 +1889,11 @@ mod tests {
         };
         tools.receive(data("41".repeat(300)));
         let log = &tools.comm_log[0];
-        assert_eq!(log.data(false, 512), format!("{}…", "A".repeat(256)));
-        assert_eq!(log.data(false, usize::MAX), "A".repeat(300));
+        assert_eq!(
+            log.data(DataFormat::Utf8, 512),
+            format!("{}…", "A".repeat(256))
+        );
+        assert_eq!(log.data(DataFormat::Utf8, usize::MAX), "A".repeat(300));
         for _ in 0..LOG_ROWS {
             tools.receive(data("42".into()));
         }

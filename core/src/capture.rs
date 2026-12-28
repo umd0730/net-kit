@@ -24,6 +24,16 @@ pub struct Filter {
     pub ports: Vec<u16>,
     /// arp、icmp、tcp、udp。空ならすべて
     pub proto: String,
+    /// 表示する種類。パケットを解釈してから判定する。
+    pub kind: PacketKind,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PacketKind {
+    #[default]
+    All,
+    Label(String),
+    Port(u16),
 }
 
 impl Filter {
@@ -33,7 +43,7 @@ impl Filter {
         let parts: Vec<String> = [
             any(self.hosts.iter().map(|h| format!("host {h}")).collect()),
             any(self.ports.iter().map(|p| format!("port {p}")).collect()),
-            match self.proto.as_str() { "" => None, "icmp" => Some("(icmp or icmp6)".into()), p => Some(p.into()) },
+            match self.proto.as_str() { "" | "other" => None, "icmp" => Some("(icmp or icmp6)".into()), p => Some(p.into()) },
         ].into_iter().flatten().collect();
         let all = parts.join(" and ");
         if all.is_empty() { all } else { format!("({all}) or (vlan and {all})") }
@@ -42,13 +52,26 @@ impl Filter {
         let host = |a: Option<IpAddr>| matches!(a, Some(IpAddr::V4(a)) if self.hosts.contains(&a));
         (self.hosts.is_empty() || host(src) || host(dst))
             && (self.ports.is_empty() || self.ports.contains(&sport) || self.ports.contains(&dport))
-            && match self.proto.as_str() { "" => true, "arp" => proto == Proto::Arp, "icmp" => proto == Proto::Icmp, "tcp" => proto == Proto::Tcp, "udp" => proto == Proto::Udp, _ => false }
+            && match self.proto.as_str() { "" => true, "arp" => proto == Proto::Arp, "icmp" => proto == Proto::Icmp, "tcp" => proto == Proto::Tcp, "udp" => proto == Proto::Udp, "other" => proto == Proto::Other, _ => false }
     }
 }
 
-struct Meta { at: i64, offset: u64, caplen: u32, len: u32, src: Option<IpAddr>, dst: Option<IpAddr>, sport: u16, dport: u16, proto: Proto }
+struct Meta { at: i64, offset: u64, caplen: u32, len: u32, src: Option<IpAddr>, dst: Option<IpAddr>, sport: u16, dport: u16, proto: Proto, label: &'static str }
+impl Filter {
+    fn matches_kind(&self, label: &str, proto: Proto, sport: u16, dport: u16) -> bool {
+        match &self.kind {
+            PacketKind::All => true,
+            PacketKind::Label(expected) => expected == label,
+            PacketKind::Port(port) => matches!(proto, Proto::Tcp | Proto::Udp)
+                && (sport == *port || dport == *port),
+        }
+    }
+}
 impl Meta {
-    fn hit(&self, f: &Filter) -> bool { f.hit(self.src, self.dst, self.sport, self.dport, self.proto) }
+    fn hit(&self, f: &Filter) -> bool {
+        f.hit(self.src, self.dst, self.sport, self.dport, self.proto)
+            && f.matches_kind(self.label, self.proto, self.sport, self.dport)
+    }
 }
 
 #[derive(Serialize)]
@@ -124,7 +147,7 @@ impl Session {
         i.out.write_all(&record_header(at, data.len() as u32, len))?;
         i.out.write_all(data)?;
         i.size = offset + data.len() as u64;
-        i.list.push(Meta { at, offset, caplen: data.len() as u32, len, src: s.src, dst: s.dst, sport: s.sport, dport: s.dport, proto: s.proto });
+        i.list.push(Meta { at, offset, caplen: data.len() as u32, len, src: s.src, dst: s.dst, sport: s.sport, dport: s.dport, proto: s.proto, label: s.label });
         i.status.packets += 1;
         i.status.bytes += len as u64;
         if i.list.len() >= MAX_PACKETS || i.size >= MAX_BYTES {
@@ -201,6 +224,7 @@ pub fn start_pcap(path: &Path, guid: &str, filter: &Filter, promiscuous: bool) -
     let mut p = Pcap::open(&crate::pcap::device_name(guid), promiscuous, 100)?;
     let text = filter.bpf();
     if !text.is_empty() { p.filter(&text)? }
+    let filter = filter.clone();
     let s = Session::create(path, p.link(), "npcap")?;
     let t = s.clone();
     std::thread::spawn(move || {
@@ -208,7 +232,16 @@ pub fn start_pcap(path: &Path, guid: &str, filter: &Filter, promiscuous: bool) -
         let mut error = None;
         while !t.stop.load(Ordering::Relaxed) {
             let mut next = Ok(true);
-            if let Err(e) = p.next(|at, len, d| next = t.push(at, len, d)) { error = Some(e); break }
+            if let Err(e) = p.next(|at, len, d| {
+                if filter.kind != PacketKind::All || filter.proto == "other" {
+                    let m = packet::summarize(d, t.link);
+                    if !filter.hit(m.src, m.dst, m.sport, m.dport, m.proto)
+                        || !filter.matches_kind(m.label, m.proto, m.sport, m.dport) {
+                        return;
+                    }
+                }
+                next = t.push(at, len, d);
+            }) { error = Some(e); break }
             match next { Ok(true) => {} Ok(false) => break, Err(e) => { error = Some(e); break } }
             if last.elapsed() > Duration::from_millis(500) {
                 t.lock().status.dropped = p.stats().dropped;
@@ -240,7 +273,8 @@ pub fn start_raw(path: &Path, ip: Ipv4Addr, filter: &Filter) -> Result<Arc<Sessi
             // recv が書いた範囲だけを読む
             let d = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
             let m = packet::summarize(d, RAW_IP);
-            if !filter.hit(m.src, m.dst, m.sport, m.dport, m.proto) { continue }
+            if !filter.hit(m.src, m.dst, m.sport, m.dport, m.proto)
+                || !filter.matches_kind(m.label, m.proto, m.sport, m.dport) { continue }
             let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64);
             match t.push(at, n as u32, d) { Ok(true) => {} Ok(false) => break, Err(e) => { error = Some(e); break } }
         }
@@ -260,7 +294,7 @@ mod tests {
     }
     #[test]
     fn bpf() {
-        let f = Filter { hosts: vec![[10, 0, 0, 1].into(), [10, 0, 0, 2].into()], ports: vec![502], proto: "tcp".into() };
+        let f = Filter { hosts: vec![[10, 0, 0, 1].into(), [10, 0, 0, 2].into()], ports: vec![502], proto: "tcp".into(), ..Default::default() };
         let e = "(host 10.0.0.1 or host 10.0.0.2) and (port 502) and tcp";
         assert_eq!(f.bpf(), format!("({e}) or (vlan and {e})"));
         assert_eq!(Filter::default().bpf(), "");
@@ -280,6 +314,13 @@ mod tests {
         assert!(s.detail(0).is_err() && s.detail(102).is_err());
         let to = dir.path().join("out.pcap");
         assert_eq!(s.export(&to, &fins).unwrap(), 26);
+        for kind in [PacketKind::Label("FINS".into()), PacketKind::Port(9600)] {
+            let picked = Filter { proto: "udp".into(), kind, ..Default::default() };
+            assert_eq!(s.page(&picked, 0, 1).unwrap().total, 26);
+            assert_eq!(s.export(&to, &picked).unwrap(), 26);
+        }
+        let wrong_protocol = Filter { proto: "tcp".into(), kind: PacketKind::Port(9600), ..Default::default() };
+        assert_eq!(s.page(&wrong_protocol, 0, 1).unwrap().total, 0);
         let b = std::fs::read(&to).unwrap();
         assert_eq!((b.len(), &b[..4]), (24 + 26 * 44, &[0xD4, 0xC3, 0xB2, 0xA1][..]));
         let path = s.path.clone();

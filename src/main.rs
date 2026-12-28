@@ -48,6 +48,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (backend, initial) = Backend::open(data_dir, fixture)?;
     gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);

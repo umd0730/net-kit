@@ -3,11 +3,12 @@
 use crate::{
     app::{NetKit, Page},
     backend::ScanEvent,
-    network::apply_scan_event,
+    network::{apply_scan_event, asked},
     tools::Mode,
     ui,
 };
 use gpui::{Context, Window, px, size};
+use gpui_component::WindowExt;
 use netkit_core::{
     capture::Session,
     comm::Event,
@@ -133,10 +134,52 @@ const STATES: &[(Page, &str, Prepare)] = &[
         let device = app.devices.ledger.devices[4].clone();
         app.edit_device(Some(device), window, cx);
     }),
+    (
+        Page::Ledger,
+        "管理者起動前の確認",
+        |app, window, cx| {
+            let device = app.devices.ledger.devices[0].clone();
+            app.edit_device(Some(device), window, cx);
+            app.confirm_restart_elevated(window, cx);
+        },
+    ),
+    (Page::Ledger, "狭い幅の詳細", |app, window, cx| {
+        let device = app.devices.ledger.devices[4].clone();
+        app.edit_device(Some(device), window, cx);
+    }),
+    (
+        Page::Ledger,
+        "応答した別の機器で更新",
+        |app, window, cx| {
+            let owner = Owner {
+                mac: "00-00-0A-77-9A-04".into(),
+                vendor: Some("OMRON TATEISI ELECTRONICS CO."),
+                count: 1,
+            };
+            app.register_arp(Ipv4Addr::new(192, 168, 3, 121), &owner, window, cx);
+        },
+    ),
     (Page::Ledger, "NICの切り替え", |app, _, _| {
         app.picking_nic = true
     }),
     (Page::Monitor, "設定", |app, window, cx| {
+        let watch = app.network.states[2].watch.clone();
+        app.edit_watch(Some(watch), window, cx);
+        app.network.buckets = buckets();
+    }),
+    (
+        Page::Monitor,
+        "応答のない機器の設定",
+        |app, window, cx| {
+            let watch = app.network.states[3].watch.clone();
+            app.edit_watch(Some(watch), window, cx);
+            app.network.buckets = buckets();
+            for bucket in &mut app.network.buckets {
+                (bucket.ok, bucket.avg, bucket.min, bucket.max) = (0, None, None, None);
+            }
+        },
+    ),
+    (Page::Monitor, "狭い幅の設定", |app, window, cx| {
         let watch = app.network.states[2].watch.clone();
         app.edit_watch(Some(watch), window, cx);
         app.network.buckets = buckets();
@@ -155,6 +198,15 @@ const STATES: &[(Page, &str, Prepare)] = &[
     }),
     (Page::Ping, "結果", |app, window, cx| {
         scanned(app, Page::Ping, window, cx)
+    }),
+    (Page::Ping, "宛先を変更した後", |app, window, cx| {
+        scanned(app, Page::Ping, window, cx);
+        app.network.scans.entry(Page::Ping).or_default().fields.set(
+            "targets",
+            "192.168.3.121",
+            window,
+            cx,
+        );
     }),
     (Page::Ping, "宛先の詳細", |app, window, cx| {
         scanned(app, Page::Ping, window, cx);
@@ -179,6 +231,21 @@ const STATES: &[(Page, &str, Prepare)] = &[
         app.network.scans.entry(Page::Arp).or_default().selected =
             Some((Ipv4Addr::new(192, 168, 3, 77), 0));
     }),
+    (Page::Arp, "NICを替えた後", |app, window, cx| {
+        scanned(app, Page::Arp, window, cx);
+        app.nic = Some("{A3}".into());
+        let scan = app.network.scans.entry(Page::Arp).or_default();
+        scan.fields.set("targets", "10.20.8.0/24", window, cx);
+    }),
+    (
+        Page::Duplicate,
+        "回数を変更した後",
+        |app, window, cx| {
+            scanned(app, Page::Duplicate, window, cx);
+            let scan = app.network.scans.entry(Page::Duplicate).or_default();
+            scan.fields.set("rounds", "10", window, cx);
+        },
+    ),
     (Page::Duplicate, "結果", |app, window, cx| {
         scanned(app, Page::Duplicate, window, cx)
     }),
@@ -209,7 +276,33 @@ const STATES: &[(Page, &str, Prepare)] = &[
             app.network.scans.entry(Page::Ports).or_default().open_only = true;
         },
     ),
+    (
+        Page::Ports,
+        "狭い幅でポートを変更した後",
+        |app, window, cx| {
+            scanned(app, Page::Ports, window, cx);
+            let scan = app.network.scans.entry(Page::Ports).or_default();
+            scan.fields.set("ports", "502, 44818", window, cx);
+        },
+    ),
+    (Page::Capture, "種類の検索", |app, window, cx| {
+        captured(app, window, cx);
+        app.show_capture_picker(false, window, cx);
+    }),
+    (
+        Page::Capture,
+        "狭い幅のプロトコル検索",
+        |app, window, cx| {
+            captured(app, window, cx);
+            app.show_capture_picker(true, window, cx);
+        },
+    ),
     (Page::Capture, "取得中", captured),
+    (Page::Capture, "絞り込み後", |app, window, cx| {
+        captured(app, window, cx);
+        app.tools.capture_fields.set("ports", "9004", window, cx);
+        app.apply_filter(window, cx);
+    }),
     (Page::Capture, "パケットの詳細", |app, window, cx| {
         captured(app, window, cx);
         app.capture_detail(3, window, cx);
@@ -267,14 +360,55 @@ const STATES: &[(Page, &str, Prepare)] = &[
     (Page::Nic, "切断中のNICの詳細", |app, _, _| {
         app.network.open_nic = Some("{A2}".into())
     }),
-    (Page::Mac, "結果", |app, window, cx| {
-        app.devices.mac.set(
-            "mac",
-            "28:e9:8e:01:20:3a 0001fc 9A-3F-11-20-C8-01 12-34",
+    (Page::Nic, "狭い幅の詳細", |app, _, _| {
+        app.network.open_nic = Some("{A2}".into())
+    }),
+    (Page::Mac, "結果", looked_up),
+    (Page::Mac, "狭い幅の結果", looked_up),
+    (Page::Ip, "NICの切り替え", |app, _, _| {
+        app.picking_ip_nic = true
+    }),
+    (
+        Page::Ip,
+        "狭い幅のサブネットマスク",
+        |app, window, cx| {
+            app.open_profile(
+                &Profile {
+                    id: 1,
+                    group: "搬送ライン".into(),
+                    name: "搬送ライン 調整用".into(),
+                    config: fixed([192, 168, 3, 100]),
+                },
+                window,
+                cx,
+            );
+            app.switch_ip_format(true, window, cx);
+        },
+    ),
+    (Page::Ip, "DHCPを選んだとき", |app, window, cx| {
+        app.open_profile(
+            &Profile {
+                id: 3,
+                group: String::new(),
+                name: "事務所（自動取得）".into(),
+                config: dhcp(),
+            },
             window,
             cx,
         );
-        app.lookup_macs(window, cx);
+    }),
+    (Page::Ip, "DHCPに戻す確認", |app, window, cx| {
+        app.nic = app
+            .nics
+            .iter()
+            .find(|nic| nic.config.as_ref().is_some_and(|config| !config.dhcp))
+            .map(|nic| nic.guid.clone());
+        app.ask_dhcp(window, cx);
+    }),
+    (Page::Ip, "台帳からIPを変更", |app, window, cx| {
+        let device = app.devices.ledger.devices[0].clone();
+        app.prepare_device_ip(device.ip.parse().unwrap(), &device.name, window, cx);
+        app.ask_ip(window, cx);
     }),
     (Page::Ip, "設定を呼び出す", |app, window, cx| {
         let profile = Profile {
@@ -295,6 +429,14 @@ const STATES: &[(Page, &str, Prepare)] = &[
         app.open_profile(&profile, window, cx);
         app.ask_ip(window, cx);
     }),
+    (
+        Page::Ip,
+        "適用を元に戻す確認",
+        |app, window, cx| {
+            app.record_applied("{A1}", dhcp(), fixed([192, 168, 3, 100]), None);
+            app.step_profile(true, window, cx);
+        },
+    ),
     (Page::Ip, "変更の履歴", |app, _, _| {
         app.network.settings_history = true
     }),
@@ -376,9 +518,11 @@ pub fn run(window: &Window, cx: &Context<NetKit>) {
 
 /// 前の場面の入力と結果を消し、見本のデータを入れ直す
 fn reset(app: &mut NetKit, window: &mut Window, cx: &mut Context<NetKit>) {
+    window.close_all_dialogs(cx);
     app.devices = crate::device::Devices::new(ledger(), window, cx);
     app.network = Default::default();
     app.tools = Default::default();
+    app.nic = None;
     app.replace_nics(nics());
     app.network.states = states();
     app.network.outages = outages();
@@ -608,7 +752,13 @@ fn scanned(app: &mut NetKit, page: Page, window: &mut Window, cx: &mut Context<N
         );
         fields.set("ports", "80, 5007", window, cx);
     }
+    let nic = app.nics[0].name.clone();
     let state = app.network.scans.entry(page).or_default();
+    if matches!(page, Page::Arp | Page::Duplicate) {
+        state.fields.set("targets", "192.168.3.0/24", window, cx);
+        state.fields.set("rounds", "5", window, cx);
+    }
+    state.asked = asked(page, &state.fields, &nic, cx);
     let ip = |last| Ipv4Addr::new(192, 168, 3, last);
     (state.targets, state.rounds) = match page {
         Page::Ping => (5, 4),
@@ -727,6 +877,16 @@ fn scanned(app: &mut NetKit, page: Page, window: &mut Window, cx: &mut Context<N
     }
 }
 
+fn looked_up(app: &mut NetKit, window: &mut Window, cx: &mut Context<NetKit>) {
+    app.devices.mac.set(
+        "mac",
+        "28:e9:8e:01:20:3a 0001fc 9A-3F-11-20-C8-01 12-34",
+        window,
+        cx,
+    );
+    app.lookup_macs(window, cx);
+}
+
 fn captured(app: &mut NetKit, window: &mut Window, cx: &mut Context<NetKit>) {
     let path = std::env::temp_dir().join(format!("net-kit-review-{}.pcap", std::process::id()));
     // Ethernet
@@ -752,7 +912,7 @@ fn captured(app: &mut NetKit, window: &mut Window, cx: &mut Context<NetKit>) {
             0x40,
             0,
             128,
-            6,
+            if index % 3 == 2 { 17 } else { 6 },
             0,
             0,
             192,
@@ -766,24 +926,29 @@ fn captured(app: &mut NetKit, window: &mut Window, cx: &mut Context<NetKit>) {
         ]);
         frame.extend(u16::to_be_bytes(sport));
         frame.extend(u16::to_be_bytes(dport));
-        frame.extend([
-            0,
-            0,
-            1,
-            index as u8,
-            0,
-            0,
-            2,
-            0,
-            0x50,
-            0x18,
-            0x20,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]);
+        if index % 3 == 2 {
+            frame.extend([0, 32, 0, 0]);
+            frame.extend([0; 12]);
+        } else {
+            frame.extend([
+                0,
+                0,
+                1,
+                index as u8,
+                0,
+                0,
+                2,
+                0,
+                0x50,
+                0x18,
+                0x20,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]);
+        }
         frame.extend(b"\x02490123456\x03");
         frame.push(0);
         let _ = session.push(

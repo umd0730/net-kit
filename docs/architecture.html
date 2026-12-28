@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Net-Kitのアーキテクチャ</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --color-bg: light-dark(oklch(0.97 0.002 90), oklch(0.16 0.002 90));
+      --color-surface: light-dark(oklch(1 0 0), oklch(0.195 0.002 90));
+      --color-text: light-dark(oklch(0.22 0.003 90), oklch(0.945 0.002 90));
+      --color-text-muted: light-dark(oklch(0.48 0.004 90), oklch(0.73 0.004 90));
+      --color-border: light-dark(oklch(0.925 0.002 90), oklch(0.285 0.003 90));
+      --color-border-control: light-dark(oklch(0.62 0.004 90), oklch(0.58 0.004 90));
+      --color-selected: light-dark(oklch(0.95 0.025 250), oklch(0.29 0.045 250));
+      --color-brand: light-dark(oklch(0.5 0.155 254), oklch(0.74 0.13 250));
+      --text-body: 0.875rem;
+      --text-heading: 1rem;
+      --spacing-1: 0.25rem;
+      --spacing-2: 0.5rem;
+      --spacing-3: 0.75rem;
+      --spacing-4: 1rem;
+      --spacing-6: 1.5rem;
+      --height-control: 2rem;
+      --height-bar: 3rem;
+      --width-nav: 14rem;
+      --width-pane: 20rem;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--color-bg);
+      color: var(--color-text);
+      font: var(--text-body)/1.65 "BIZ UDPGothic", "Noto Sans CJK JP", system-ui, sans-serif;
+    }
+    header { background: var(--color-surface); border-bottom: 1px solid var(--color-border); }
+    header h1, .layout { max-width: calc(5 * var(--width-nav)); margin: auto; }
+    header h1 { min-height: var(--height-bar); display: flex; align-items: center; padding: 0 var(--spacing-6); }
+    h1, h2, h3 { font-size: var(--text-heading); margin: 0; }
+    .layout { display: grid; grid-template-columns: var(--width-nav) 1fr; align-items: start; }
+    nav { display: grid; gap: var(--spacing-1); padding: var(--spacing-6) var(--spacing-4); }
+    button {
+      min-height: var(--height-control);
+      padding: var(--spacing-1) var(--spacing-3);
+      background: var(--color-surface);
+      color: inherit;
+      border: 1px solid var(--color-border-control);
+      border-radius: var(--spacing-1);
+      font: inherit;
+      cursor: pointer;
+      text-align: left;
+    }
+    nav button { background: transparent; border-color: transparent; }
+    button:hover, button[aria-pressed="true"] { background: var(--color-selected); }
+    button[aria-pressed="true"] { border-color: var(--color-brand); font-weight: bold; }
+    :focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }
+    main { min-width: 0; padding: var(--spacing-6); background: var(--color-surface); }
+    .connectivity { display: grid; gap: var(--spacing-1); border-bottom: 1px solid var(--color-border); padding-bottom: var(--spacing-4); margin-bottom: var(--spacing-6); }
+    .connectivity p, .stage-detail p { margin: 0; }
+    .muted, dt { color: var(--color-text-muted); }
+    .flow { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-2); margin: var(--spacing-4) 0; }
+    .flow button { min-height: var(--height-bar); }
+    .flow span { color: var(--color-text-muted); }
+    .stage-detail { border-left: var(--spacing-1) solid var(--color-brand); padding: 0 var(--spacing-3); min-height: var(--height-bar); }
+    dl { display: grid; grid-template-columns: max-content 1fr; gap: var(--spacing-3) var(--spacing-6); margin: var(--spacing-6) 0; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    details { border-top: 1px solid var(--color-border); padding-top: var(--spacing-4); }
+    summary { cursor: pointer; font-weight: bold; }
+    a { color: var(--color-brand); overflow-wrap: anywhere; }
+    code { font-size: inherit; }
+    @media (max-width: 48rem) {
+      .layout { grid-template-columns: 1fr; }
+      nav { display: flex; flex-wrap: wrap; padding: var(--spacing-3) var(--spacing-4); }
+      main { padding: var(--spacing-4); }
+      dl { column-gap: var(--spacing-4); }
+    }
+  </style>
+</head>
+<body>
+<header><h1>Net-Kitのアーキテクチャ</h1></header>
+<div class="layout">
+  <nav aria-label="機能" id="features"></nav>
+  <main>
+    <section class="connectivity" aria-label="インターネット接続の調査結果">
+      <h2>インターネット接続が必須の機能はありません</h2>
+      <p class="muted">調査や通信には指定先への経路が必要です。インターネット上のIPを指定した場合、その宛先への通信にはインターネット経路を使います。</p>
+    </section>
+    <section aria-labelledby="feature-title">
+      <h2 id="feature-title"></h2>
+      <div class="flow" id="flow" role="group" aria-label="処理の経路"></div>
+      <div class="stage-detail" aria-live="polite">
+        <h3 id="stage-title"></h3>
+        <p id="stage-description"></p>
+      </div>
+      <dl>
+        <dt>通信先</dt><dd id="target"></dd>
+        <dt>保存先</dt><dd id="storage"></dd>
+        <dt>確認したコード</dt><dd id="sources"></dd>
+      </dl>
+    </section>
+    <details>
+      <summary>事前取得と運用時の違い</summary>
+      <p>リリースの取得、任意のNpcapの入手、ビルド用依存関係の取得、OUI一覧の更新には外部配布元へのアクセスが発生します。インストーラーやNpcapを事前に取得して持ち込めます。メーカー検索はビルド時に同梱したOUI一覧を使います。</p>
+      <p>通信先と保存先は実行時の呼び出しをコードで確認しました。依存関係の宣言、インストーラー、OUI更新スクリプトもあわせて確認しました。</p>
+    </details>
+  </main>
+</div>
+<script>
+  const architecture = [
+    {
+      title: "全体構成",
+      steps: [
+        ["画面", "GPUIとgpui-componentで11画面を表示します。NICの選択と管理者起動はサイドバーから操作できます。"],
+        ["画面と処理の接続", "NetKitが入力を読み取り、Backendを介して時間のかかる処理をバックグラウンドで実行します。"],
+        ["netkit-core", "TCP・UDP、監視、パケット解析、台帳、IP設定などを画面から独立して処理します。"],
+        ["Windows・ローカル保存", "WindowsのNICやソケットを使い、SQLiteとキャプチャ用ファイルをPC内に保存します。"]
+      ],
+      target: "選択したNICと、機能ごとに指定した相手。管理者によるIP設定の結果通知は127.0.0.1。",
+      storage: "%LOCALAPPDATA%\\jp.netkit.desktop\\net-kit.db。キャプチャの一時PCAPは同じ保存先のcapturesフォルダー。",
+      sources: ["src/main.rs", "src/app.rs", "src/backend.rs", "core/src/lib.rs", "core/src/store.rs"]
+    },
+    {
+      title: "管理台帳",
+      steps: [
+        ["一覧・詳細", "機器の検索、編集、CSVの取り込みと書き出しをここから操作します。"],
+        ["SQLite", "設備と機器の情報を保存します。変更の前後を画面が記憶し、元に戻せます。"],
+        ["IP設定", "行末のボタンで登録IPを固定IPの入力欄に写します。Windowsに反映する前に適用内容を確認します。"]
+      ],
+      target: "なし。台帳から調査画面へ移り、調査を開始すると指定先と通信します。",
+      storage: "ローカルSQLiteと、利用者が選んだCSV。",
+      sources: ["src/device.rs", "core/src/store.rs", "core/src/csvio.rs"]
+    },
+    {
+      title: "常時監視",
+      steps: [
+        ["監視一覧", "宛先、NIC、確認方法、間隔、失敗回数を登録します。通信断と応答の件数を一覧の上で確認できます。"],
+        ["監視タスク", "登録ごとにPingまたはTCP接続を繰り返し、連続失敗と復旧を判定します。"],
+        ["履歴", "応答時間のサンプルと通信断の記録をSQLiteに保存して、詳細に表示します。"]
+      ],
+      target: "登録した機器のIPアドレス。TCP監視では登録ポートも使用。",
+      storage: "ローカルSQLite。通信断の記録は指定先へCSV保存できます。",
+      sources: ["src/network.rs", "core/src/monitor.rs", "core/src/store.rs", "core/src/scan.rs"]
+    },
+    {
+      title: "Ping",
+      steps: [
+        ["宛先指定", "台帳または直接入力から宛先を選び、試行回数を指定します。"],
+        ["ICMP", "選択したNICのIPv4を送信元に、WindowsのICMP APIで宛先へ問い合わせます。"],
+        ["結果", "応答と送信の件数を集計し、宛先ごとに応答率、時間、各回の結果を表示します。"]
+      ],
+      target: "指定したIPv4アドレス。",
+      storage: "実行中はメモリ。必要な結果をCSVに保存できます。",
+      sources: ["src/network.rs", "core/src/scan.rs", "core/src/os/windows.rs"]
+    },
+    {
+      title: "ARP探索",
+      steps: [
+        ["範囲指定", "調査するNICと、同じリンク上のIPv4範囲を指定します。"],
+        ["ARP", "Npcapが使える場合はEthernetフレームで調査し、使えない場合はWindowsの隣接解決APIを使います。"],
+        ["結果", "IPアドレスと応答したMACアドレスを示します。選んだ機器は台帳へ登録できます。"]
+      ],
+      target: "選択したNICのリンク上の機器。",
+      storage: "結果はメモリ。登録した機器はSQLite。調査結果はCSVに保存できます。",
+      sources: ["src/network.rs", "core/src/scan.rs", "core/src/pcap.rs", "core/src/os/windows.rs"]
+    },
+    {
+      title: "IP重複調査",
+      steps: [
+        ["範囲指定", "調べるIPv4範囲を指定します。"],
+        ["ARP", "同じIPに対して繰り返し確認し、応答したMACを集めます。Windowsの隣接解決APIだけでは、一度に一つの応答を扱います。"],
+        ["比較", "同じIPに複数のMACが見つかると、取得した応答を一覧に示します。"]
+      ],
+      target: "選択したNICのリンク上の機器。",
+      storage: "結果はメモリ。必要な結果をCSVに保存できます。",
+      sources: ["src/network.rs", "core/src/scan.rs", "core/src/packet.rs"]
+    },
+    {
+      title: "ポート確認",
+      steps: [
+        ["範囲指定", "宛先とTCPポートを指定します。"],
+        ["TCP接続", "選択したNICのアドレスにソケットを結び付け、指定ポートに接続を試みます。"],
+        ["結果", "接続できたか、拒否されたか、応答を確認できなかったかを宛先とポートごとに表示します。"]
+      ],
+      target: "指定したIPv4アドレスとTCPポート。",
+      storage: "結果はメモリ。必要な結果をCSVに保存できます。",
+      sources: ["src/network.rs", "core/src/scan.rs"]
+    },
+    {
+      title: "パケットキャプチャ",
+      steps: [
+        ["取得", "選んだNICから、NpcapまたはWindowsのIPv4 raw socketでパケットを取得します。raw socketには管理者権限が必要です。"],
+        ["一時PCAP・目次", "パケットはPCAPに書き、時刻、アドレス、種類などの目次をメモリに持ちます。"],
+        ["集計・絞り込み", "取得件数と表示件数を集計します。送受信IP、ポート、プロトコル、種類の条件は一覧とPCAPの書き出しに適用します。"]
+      ],
+      target: "選択したNIC上の通信を受信。",
+      storage: "一時PCAP。保存操作で利用者が選んだPCAPに書き出します。",
+      sources: ["src/tools.rs", "src/backend.rs", "core/src/capture.rs", "core/src/packet.rs", "core/src/pcap.rs"]
+    },
+    {
+      title: "通信テスト",
+      steps: [
+        ["送受信の操作", "TCP接続、TCP待受、UDPを選択します。入力はUTF-8、ASCII、HEX、BINを選べます。"],
+        ["ソケット", "coreの通信処理がデータをバイト列で送り、相手から受け取ります。"],
+        ["通信の記録", "接続、切断、受信と送信を時刻順に表示します。選択中の表記で内容を確認できます。"]
+      ],
+      target: "指定したIPアドレスとポート、または接続してきた相手。自分のPC内でも試せます。",
+      storage: "直近の通信記録はメモリ。CSVの書き出しやデータのコピーを選べます。",
+      sources: ["src/tools.rs", "src/comm_events.rs", "core/src/comm.rs"]
+    },
+    {
+      title: "MACアドレス検索",
+      steps: [
+        ["検索", "MACアドレスまたは先頭部分を入力します。"],
+        ["内蔵OUI一覧", "アプリに同梱した一覧から、最も長く一致する割り当てを調べます。"],
+        ["結果", "見つかった登録名と、対応するMACの先頭部分を表示します。"]
+      ],
+      target: "なし。メーカーの検索はPC内で完結。",
+      storage: "OUI一覧は実行ファイルに同梱。検索結果はメモリ。",
+      sources: ["src/device.rs", "core/src/oui.rs", "core/data/update-oui.mjs"]
+    },
+    {
+      title: "IP設定",
+      steps: [
+        ["設定案", "NICを選び、固定IPv4をCIDRかサブネットマスクで入力します。登録した設定に重ねると、同じ範囲の機器を台帳から表示します。"],
+        ["適用の確認", "設定前後を表示します。DHCPに戻す場合はIPとDNSの自動取得を設定します。"],
+        ["Windows", "必要な場合はUACで昇格し、netshに設定を渡します。昇格側の結果はループバックで受け取ります。"],
+        ["変更履歴", "変更前後の設定と、登録した設定をローカルSQLiteに保存します。"]
+      ],
+      target: "設定時はローカルWindows。DHCPアドレスの取得は、Windowsからネットワーク内のDHCPサーバーへ通信。",
+      storage: "NICの設定はWindows。登録した設定と変更の履歴はローカルSQLite。",
+      sources: ["src/network.rs", "src/elevate.rs", "core/src/ipconfig.rs", "core/src/os/windows.rs", "core/src/store.rs"]
+    },
+    {
+      title: "ネットワーク情報",
+      steps: [
+        ["読み取り", "WindowsからNIC、IPv4、ゲートウェイ、DNSなどを読み取ります。"],
+        ["統計", "リンク速度と送受信、エラーのカウンターをWindowsから取得します。"],
+        ["表示", "一覧からNICを選び、そのNICの値を詳細で確認します。"]
+      ],
+      target: "なし。NICについてWindowsが保持する情報を参照します。",
+      storage: "画面表示用のデータはメモリ。",
+      sources: ["src/network.rs", "src/backend.rs", "core/src/os/windows.rs"]
+    }
+  ];
+
+  const get = id => document.getElementById(id);
+  const featureNav = get("features");
+  const flow = get("flow");
+
+  function chooseStage(steps, index) {
+    flow.querySelectorAll("button").forEach((button, i) => {
+      button.setAttribute("aria-pressed", String(i === index));
+    });
+    const [title, description] = steps[index];
+    get("stage-title").textContent = title;
+    get("stage-description").textContent = description;
+  }
+
+  function chooseFeature(index) {
+    const feature = architecture[index];
+    featureNav.querySelectorAll("button").forEach((button, i) => {
+      button.setAttribute("aria-pressed", String(i === index));
+    });
+    get("feature-title").textContent = feature.title;
+    get("target").textContent = feature.target;
+    get("storage").textContent = feature.storage;
+    get("sources").replaceChildren(...feature.sources.flatMap((path, i) => {
+      const link = document.createElement("a");
+      link.href = "../" + path;
+      link.textContent = path;
+      return i === 0 ? [link] : ["、", link];
+    }));
+    flow.replaceChildren();
+    feature.steps.forEach(([title], stage) => {
+      if (stage > 0) {
+        const arrow = document.createElement("span");
+        arrow.textContent = "→";
+        arrow.setAttribute("aria-hidden", "true");
+        flow.append(arrow);
+      }
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = title;
+      button.addEventListener("click", () => chooseStage(feature.steps, stage));
+      flow.append(button);
+    });
+    chooseStage(feature.steps, 0);
+  }
+
+  architecture.forEach((feature, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = feature.title;
+    button.addEventListener("click", () => chooseFeature(index));
+    featureNav.append(button);
+  });
+  chooseFeature(0);
+</script>
+</body>
+</html>

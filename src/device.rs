@@ -54,6 +54,8 @@ pub struct Devices {
     edit: Fields,
     /// 保存せずに別の行へ移ったときの、書きかけの値
     drafts: HashMap<Option<String>, [String; 8]>,
+    /// 応答した機器で更新するときの、台帳と違うメーカー。どの機器のものかと一緒に持つ
+    other_maker: Option<(Option<String>, &'static str)>,
     pub mac: Fields,
     mac_rows: Rc<Vec<ui::Cells>>,
     /// コピーする行
@@ -80,6 +82,7 @@ impl Devices {
             editor: None,
             edit: Fields::default(),
             drafts: HashMap::new(),
+            other_maker: None,
             indices: Rc::default(),
             rows: Rc::default(),
             mac: Fields::default(),
@@ -98,6 +101,17 @@ impl Devices {
         if let Some(id) = self.editor.take() {
             self.drafts.remove(&id);
         }
+        self.other_maker = None;
+    }
+
+    pub fn has_draft(&self, cx: &App) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|id| self.edit.values(*KEYS, cx) != self.saved(id))
+            || self
+                .drafts
+                .iter()
+                .any(|(id, values)| *values != self.saved(id))
     }
 
     fn saved(&self, id: &Option<String>) -> [String; 8] {
@@ -241,8 +255,57 @@ impl NetKit {
                 .iter()
                 .position(|index| Some(&state.ledger.devices[*index].id) == id.as_ref())
         });
+        let devices = state
+            .indices
+            .iter()
+            .map(|i| {
+                let device = &state.ledger.devices[*i];
+                (
+                    device.ip.parse::<std::net::Ipv4Addr>().ok(),
+                    device.name.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let open_ip = ui::row_callback(cx, move |app, index, window, cx| {
+            if let (Some(ip), name) = &devices[index] {
+                app.prepare_device_ip(*ip, name, window, cx);
+            }
+        });
+        let valid = state
+            .indices
+            .iter()
+            .map(|i| {
+                state.ledger.devices[*i]
+                    .ip
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok()
+            })
+            .collect::<Vec<_>>();
+        let compact = ui::room(window) < WIDTH_PANE + WIDTH_FIELD_LG + WIDTH_FIELD_MD;
+        let action_width = if compact {
+            WIDTH_FIELD_SM + 2. * SPACING_2
+        } else {
+            WIDTH_FIELD_MD
+        };
         let table = ui::table("devices", COLUMNS, state.rows.clone())
             .click(on_row)
+            .action(action_width, move |index| {
+                let open = open_ip.clone();
+                ui::control(
+                    "device-use-ip",
+                    if compact {
+                        "PCのIP設定へ"
+                    } else {
+                        "PCのIP設定に使う"
+                    },
+                )
+                .w_full()
+                .disabled(!valid[index])
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    open(index, window, cx);
+                })
+            })
             .selected(selected)
             .pane(state.editor.is_some())
             .empty(if state.ledger.devices.is_empty() {
@@ -253,6 +316,12 @@ impl NetKit {
             .render(window, cx);
         let detail = state.editor.clone().map(|editing| {
             let editing_existing = editing.is_some();
+            let other_maker = self
+                .devices
+                .other_maker
+                .as_ref()
+                .filter(|(id, _)| *id == editing)
+                .map(|(_, vendor)| *vendor);
             let fields = &mut self.devices.edit;
             // IPアドレスがなければ、渡す宛先がない
             let reachable = fields.ip("ip", "", cx).is_ok();
@@ -277,6 +346,15 @@ impl NetKit {
                     ui::PANE_BODY
                 };
                 inputs = inputs.child(fields.field(key, col.name, "", width, window, cx));
+                // メーカーと型式で1行なので、その行の下に出す
+                if let Some(vendor) = other_maker.filter(|_| *key == "model") {
+                    inputs = inputs.child(
+                        div()
+                            .w_full()
+                            .text_color(cx.theme().warning)
+                            .child(format!("応答した機器のメーカーは「{vendor}」です")),
+                    );
+                }
             }
             form.child(ui::on_enter(inputs, cx, |view, window, cx| {
                 view.save_device(window, cx)
@@ -296,6 +374,17 @@ impl NetKit {
                                 .disabled(saving)
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.delete_device(window, cx)
+                                })),
+                        )
+                        .child(
+                            ui::control("device-pane-use-ip", "PCのIP設定に使う")
+                                .disabled(!reachable)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    let edit = &view.devices.edit;
+                                    let name = edit.get("name", cx);
+                                    if let Ok(ip) = edit.ip("ip", "IPアドレス", cx) {
+                                        view.prepare_device_ip(ip, &name, window, cx);
+                                    }
                                 })),
                         )
                     }),
@@ -372,15 +461,26 @@ impl NetKit {
             .iter()
             .find(|d| d.ip == address)
             .cloned();
-        let previous_vendor = device.as_ref().is_some_and(|d| !d.maker.is_empty());
+        let replaced = device
+            .as_ref()
+            .is_some_and(|d| !d.mac.is_empty() && d.mac != owner.mac);
         self.go(Page::Ledger, window, cx);
         self.edit_device(device, window, cx);
+        self.devices.other_maker = None;
+        // 書きかけが残っていれば、その値と比べる
+        let maker = self.devices.edit.get("maker", cx);
         self.devices.edit.set("ip", address, window, cx);
         self.devices.edit.set("mac", owner.mac.clone(), window, cx);
-        if !previous_vendor {
+        if maker.is_empty() {
             self.devices
                 .edit
                 .set("maker", owner.vendor.unwrap_or(""), window, cx);
+        } else if replaced {
+            self.devices.other_maker = self
+                .devices
+                .editor
+                .clone()
+                .map(|id| (id, owner.vendor.unwrap_or("不明")));
         }
     }
 
@@ -586,6 +686,7 @@ impl NetKit {
                             state.undo.remove(0);
                         }
                         state.editor = None;
+                        state.other_maker = None;
                         state.rebuild(cx);
                         let kept = typing.is_some_and(|typing| state.reopen(typing, window, cx));
                         ui::focus_table(window, cx);
@@ -747,7 +848,7 @@ impl NetKit {
                             .map(|row| {
                                 let status = match row.kind {
                                     "invalid" => "読み取れません（6桁か12桁の16進数）",
-                                    "local" => "端末が自分で決めたアドレス（メーカー不明）",
+                                    "local" => "端末が決めたアドレス（メーカー不明）",
                                     "multicast" => "一斉送信用のアドレス",
                                     "unknown" => "メーカー不明（登録が見つかりません）",
                                     _ => "",

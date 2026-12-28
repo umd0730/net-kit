@@ -32,13 +32,19 @@ pub struct Field { pub name: &'static str, pub value: String, pub at: usize, pub
 pub struct Layer { pub name: String, pub at: usize, pub len: usize, pub fields: Vec<Field> }
 
 /// よく使うポートの名前。推定なので、画面では種類の欄だけに出す
+pub const SERVICES: &[(u16, &str)] = &[
+    (21, "FTP"), (22, "SSH"), (23, "Telnet"), (53, "DNS"), (67, "DHCP"), (68, "DHCP"),
+    (69, "TFTP"), (80, "HTTP"), (102, "S7"), (123, "NTP"), (137, "NetBIOS"), (138, "NetBIOS"),
+    (161, "SNMP"), (162, "SNMP"), (443, "HTTPS"), (445, "SMB"), (502, "Modbus/TCP"),
+    (1883, "MQTT"), (1900, "SSDP"), (2222, "EtherNet/IP"), (3389, "RDP"), (4840, "OPC UA"),
+    (5006, "MELSEC"), (5007, "MELSEC"), (5353, "mDNS"), (5355, "LLMNR"), (5562, "MELSEC"),
+    (5900, "VNC"), (8080, "HTTP"), (8501, "KV"), (9600, "FINS"), (44818, "EtherNet/IP"),
+    (61450, "CC-Link IE FB"),
+];
+
 pub fn service(port: u16) -> Option<&'static str> {
-    Some(match port {
-        21 => "FTP", 22 => "SSH", 23 => "Telnet", 53 => "DNS", 67 | 68 => "DHCP", 69 => "TFTP", 80 | 8080 => "HTTP", 102 => "S7", 123 => "NTP",
-        137 | 138 => "NetBIOS", 161 | 162 => "SNMP", 443 => "HTTPS", 445 => "SMB", 502 => "Modbus/TCP", 1883 => "MQTT", 2222 | 44818 => "EtherNet/IP",
-        3389 => "RDP", 4840 => "OPC UA", 5353 => "mDNS", 5355 => "LLMNR", 1900 => "SSDP", 5900 => "VNC", 5006 | 5007 | 5562 => "MELSEC", 8501 => "KV", 9600 => "FINS",
-        61450 => "CC-Link IE FB", _ => return None,
-    })
+    let index = SERVICES.binary_search_by_key(&port, |(number, _)| *number).ok()?;
+    Some(SERVICES[index].1)
 }
 
 /// 番号だけでは読めないので、名前がわかるものは添える
