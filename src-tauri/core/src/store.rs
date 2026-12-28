@@ -235,13 +235,16 @@ impl Store {
     }
     pub fn save_watch(&self, w: &Watch) -> Result<i64> {
         let c = self.db();
-        let id = (w.id != 0).then_some(w.id);
+        // 通信断の記録は監視を消した後も残る。別の機器の記録と混ざらないよう、使った番号は二度と使わない
+        let id = if w.id != 0 { w.id } else {
+            c.query_row("SELECT 1 + MAX(COALESCE((SELECT MAX(id) FROM watch), 0), COALESCE((SELECT MAX(watch) FROM outages), 0), COALESCE((SELECT MAX(watch) FROM samples), 0))", [], |r| r.get(0))?
+        };
         c.execute(
             "INSERT INTO watch VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(id) DO UPDATE SET name = excluded.name, host = excluded.host, method = excluded.method,
              port = excluded.port, nic = excluded.nic, interval_ms = excluded.interval_ms, timeout_ms = excluded.timeout_ms, fails = excluded.fails, enabled = excluded.enabled",
             params![id, w.name, w.host.to_string(), w.method, w.port, w.nic, w.interval_ms, w.timeout_ms, w.fails, w.enabled],
         )?;
-        Ok(id.unwrap_or_else(|| c.last_insert_rowid()))
+        Ok(id)
     }
     /// 応答時間の記録も消す。通信断の記録は、後で調べるために残す
     pub fn remove_watch(&self, id: i64) -> Result<()> {
@@ -281,18 +284,26 @@ impl Store {
         let mut s = c.prepare_cached(sql)?;
         Ok(s.query_map(params![watch, from, to, step], |r| Ok(Bucket { at: r.get(0)?, sent: r.get(1)?, ok: r.get(2)?, avg: r.get(3)?, min: r.get(4)?, max: r.get(5)? }))?.collect::<rusqlite::Result<_>>()?)
     }
-    pub fn outage_down(&self, w: &Watch, at: i64, reason: &str) -> Result<Outage> {
-        let c = self.db();
-        c.execute("INSERT INTO outages(watch, name, host, down_at, reason) VALUES(?1, ?2, ?3, ?4, ?5)", params![w.id, w.name, w.host.to_string(), at, reason])?;
-        Ok(Outage { id: c.last_insert_rowid(), watch: w.id, name: w.name.clone(), host: w.host.to_string(), down_at: at, up_at: None, stopped_at: None, reason: reason.into() })
-    }
-    pub fn outage_up(&self, id: i64, at: i64) -> Result<()> {
-        self.db().execute("UPDATE outages SET up_at = ?2 WHERE id = ?1", params![id, at])?;
+    /// 通信断の今の状態を書く。同じ監視の同じ始まりなら上書きするので、失敗したら何度でもやり直せる
+    pub fn save_outage(&self, o: &mut Outage) -> Result<()> {
+        let mut c = self.db();
+        let t = c.transaction()?;
+        let old: Option<i64> = t.query_row("SELECT id FROM outages WHERE watch = ?1 AND down_at = ?2", params![o.watch, o.down_at], |r| r.get(0)).optional()?;
+        t.execute(
+            "INSERT INTO outages(id, watch, name, host, down_at, up_at, stopped_at, reason) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET up_at = excluded.up_at, stopped_at = excluded.stopped_at",
+            params![old, o.watch, o.name, o.host, o.down_at, o.up_at, o.stopped_at, o.reason],
+        )?;
+        let id = old.unwrap_or_else(|| t.last_insert_rowid());
+        t.commit()?;
+        o.id = id;
         Ok(())
     }
-    pub fn outage_stop(&self, id: i64, at: i64) -> Result<()> {
-        self.db().execute("UPDATE outages SET stopped_at = ?2 WHERE id = ?1 AND up_at IS NULL", params![id, at])?;
-        Ok(())
+    /// 試験で、通信断を書けない状態にする
+    #[cfg(test)]
+    pub fn break_outages(&self, on: bool) {
+        let sql = if on { "ALTER TABLE outages RENAME TO outages_away" } else { "ALTER TABLE outages_away RENAME TO outages" };
+        self.db().execute_batch(sql).unwrap();
     }
     pub fn outages(&self, from: i64, to: i64) -> Result<Vec<Outage>> {
         let c = self.db();
@@ -358,11 +369,34 @@ mod tests {
         assert_eq!(s.buckets(1, base, base + 120_000, 10_000).unwrap().len(), 6);
         assert_eq!(s.buckets(1, base, base + 120_000, 60_000).unwrap().len(), 2);
     }
+    fn outage(watch: i64, down_at: i64) -> Outage {
+        Outage { id: 0, watch, name: "検査機".into(), host: "192.168.3.39".into(), down_at, up_at: None, stopped_at: None, reason: "応答なし".into() }
+    }
+    #[test]
+    fn removed_watch_id_is_not_reused() {
+        let s = Store::memory().unwrap();
+        let id = s.save_watch(&watch()).unwrap();
+        s.save_outage(&mut outage(id, 5_000)).unwrap();
+        s.remove_watch(id).unwrap();
+        assert!(s.save_watch(&watch()).unwrap() > id);
+        assert_eq!(s.outages(0, 10_000).unwrap().len(), 1);
+    }
+    #[test]
+    fn saving_outage_again_updates_it() {
+        let s = Store::memory().unwrap();
+        let mut o = outage(1, 5_000);
+        s.save_outage(&mut o).unwrap();
+        let id = o.id;
+        (o.id, o.up_at) = (0, Some(8_000));
+        s.save_outage(&mut o).unwrap();
+        let list = s.outages(0, 10_000).unwrap();
+        assert_eq!((list.len(), list[0].id, list[0].up_at), (1, id, Some(8_000)));
+    }
     #[test]
     fn unfinished_outage_is_closed() {
         let s = Store::memory().unwrap();
         let id = s.save_watch(&watch()).unwrap();
-        s.outage_down(&Watch { id, ..watch() }, 5_000, "応答なし").unwrap();
+        s.save_outage(&mut outage(id, 5_000)).unwrap();
         s.add_samples(&[Sample { watch: id, at: 9_000, rtt: None }]).unwrap();
         s.close_open_outages().unwrap();
         let o = &s.outages(0, 10_000).unwrap()[0];

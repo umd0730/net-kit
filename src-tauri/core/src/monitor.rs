@@ -40,7 +40,7 @@ pub enum Event { Sample { state: State }, Outage { outage: Outage }, /** 記録�
 
 type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 struct Running { state: State, task: Option<JoinHandle<()>>, outage: Option<Outage> }
-struct Shared { store: Arc<Store>, emit: Emit, list: Mutex<HashMap<i64, Running>>, samples: mpsc::UnboundedSender<Sample>, nics: Mutex<(i64, Vec<os::Nic>)> }
+struct Shared { store: Arc<Store>, emit: Emit, list: Mutex<HashMap<i64, Running>>, samples: mpsc::UnboundedSender<Sample>, /** 保存できていない通信断。直るまで書き直す */ unsaved: Mutex<Vec<Outage>>, nics: Mutex<(i64, Vec<os::Nic>)> }
 #[derive(Clone)]
 pub struct Monitor(Arc<Shared>);
 
@@ -73,6 +73,22 @@ impl Shared {
             Err(_) => Err("監視の処理が止まりました".into()),
         }
     }
+    /// 通信断を保存する。失敗したら預かり、1秒ごとの書き込みでやり直す。保存できたものを返す
+    fn keep(&self, mut o: Outage) -> Option<Outage> {
+        let mut unsaved = lock(&self.unsaved);
+        unsaved.retain(|x| (x.watch, x.down_at) != (o.watch, o.down_at));
+        if self.store.save_outage(&mut o).is_ok() { return Some(o) }
+        unsaved.push(o);
+        None
+    }
+    fn retry(&self) -> (Vec<Outage>, Option<Error>) {
+        let (mut unsaved, mut done) = (lock(&self.unsaved), vec![]);
+        while let Some(o) = unsaved.first_mut() {
+            if let Err(e) = self.store.save_outage(o) { return (done, Some(e)) }
+            done.push(unsaved.remove(0));
+        }
+        (done, None)
+    }
     fn record(&self, w: &Watch, judge: &mut Judge, at: i64, result: std::result::Result<u32, String>) {
         let sample = Sample { watch: w.id, at, rtt: result.as_ref().ok().copied() };
         let _ = self.samples.send(sample);
@@ -85,15 +101,15 @@ impl Shared {
             if r.task.is_none() { return }
             match turn {
                 Turn::Down { at, reason } => {
-                    r.outage = self.store.outage_down(w, at, &reason).ok();
+                    let o = Outage { id: 0, watch: w.id, name: w.name.clone(), host: w.host.to_string(), down_at: at, up_at: None, stopped_at: None, reason };
+                    outage = self.keep(o.clone());
+                    r.outage = Some(o);
                     (r.state.state, r.state.since) = ("down", Some(at));
-                    outage = r.outage.clone();
                 }
                 Turn::Up { at } => {
                     if let Some(mut o) = r.outage.take() {
-                        let _ = self.store.outage_up(o.id, at);
                         o.up_at = Some(at);
-                        outage = Some(o);
+                        outage = self.keep(o);
                     }
                     (r.state.state, r.state.since) = ("up", Some(at));
                 }
@@ -114,22 +130,30 @@ impl Monitor {
     pub fn start(store: Arc<Store>, emit: Emit) -> Result<Self> {
         store.close_open_outages()?;
         let (samples, mut rx) = mpsc::unbounded_channel::<Sample>();
-        let m = Self(Arc::new(Shared { store: store.clone(), emit: emit.clone(), list: Mutex::new(HashMap::new()), samples, nics: Mutex::new((0, vec![])) }));
+        let m = Self(Arc::new(Shared { store: store.clone(), emit: emit.clone(), list: Mutex::new(HashMap::new()), samples, unsaved: Mutex::default(), nics: Mutex::new((0, vec![])) }));
         // 1件ずつ書くとディスクを使い続けるので、1秒分をまとめる
+        let me = Arc::downgrade(&m.0);
         tokio::spawn(async move {
             let (mut kept, mut failing, mut purged) = (Vec::new(), false, 0);
             loop {
-                let closed = rx.recv_many(&mut kept, 10_000).await == 0;
+                // 監視が止まっていても、保存できなかった通信断は書き直す
+                let closed = tokio::time::timeout(Duration::from_secs(1), rx.recv_many(&mut kept, 10_000)).await == Ok(0);
+                let (done, mut error) = me.upgrade().map(|s| s.retry()).unwrap_or_default();
+                for outage in done { emit(Event::Outage { outage }) }
                 if !kept.is_empty() {
                     match store.add_samples(&kept) {
-                        Ok(()) => { kept.clear(); if std::mem::take(&mut failing) { emit(Event::Storage { message: None }) } }
+                        Ok(()) => kept.clear(),
                         Err(e) => {
-                            failing = true;
-                            emit(Event::Storage { message: Some(e.message) });
+                            error = Some(e);
                             // 直るまで手元に残す。残しすぎてメモリを使い切らない
                             if kept.len() > 200_000 { kept.drain(..100_000); }
                         }
                     }
+                }
+                match error {
+                    Some(e) => { failing = true; emit(Event::Storage { message: Some(e.message) }) }
+                    None if std::mem::take(&mut failing) => emit(Event::Storage { message: None }),
+                    None => {}
                 }
                 if closed { break }
                 if now_ms() - purged > 3_600_000 { purged = now_ms(); let _ = store.purge(purged); }
@@ -169,10 +193,8 @@ impl Monitor {
         if let Some(t) = r.task.take() { t.abort() }
         r.state.state = "stopped";
         if let Some(mut o) = r.outage.take() {
-            let at = now_ms();
-            let _ = self.0.store.outage_stop(o.id, at);
-            o.stopped_at = Some(at);
-            (self.0.emit)(Event::Outage { outage: o });
+            o.stopped_at = Some(now_ms());
+            if let Some(outage) = self.0.keep(o) { (self.0.emit)(Event::Outage { outage }) }
         }
     }
     pub fn states(&self) -> Vec<State> {
@@ -224,6 +246,27 @@ mod tests {
         assert_eq!(j.next(6, Some("応答なし"), 3), Turn::None);
         assert_eq!(j.next(7, None, 3), Turn::Up { at: 7 });
         assert_eq!(j.next(8, None, 3), Turn::None);
+    }
+
+    /// 保存先に書けない間に始まり、終わった通信断も、書けるようになれば残る
+    #[tokio::test]
+    async fn outage_is_saved_after_storage_recovers() {
+        let store = Arc::new(Store::memory().unwrap());
+        let messages = Arc::new(Mutex::new(vec![]));
+        let m2 = messages.clone();
+        let m = Monitor::start(store.clone(), Arc::new(move |e| if let Event::Storage { message } = e { m2.lock().unwrap().push(message.is_some()) })).unwrap();
+        let mut o = Outage { id: 0, watch: 1, name: "検査機".into(), host: "192.168.3.39".into(), down_at: 5_000, up_at: None, stopped_at: None, reason: "応答なし".into() };
+        store.break_outages(true);
+        assert!(m.0.keep(o.clone()).is_none());
+        o.up_at = Some(8_000);
+        assert!(m.0.keep(o).is_none());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        store.break_outages(false);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let list = store.outages(0, 10_000).unwrap();
+        assert_eq!((list.len(), list[0].up_at), (1, Some(8_000)));
+        let messages = messages.lock().unwrap();
+        assert!(messages.contains(&true) && messages.last() == Some(&false));
     }
 
     /// 本物の TCP の待ち受けを閉じて開き、断と復旧が記録されるまでを確かめる
