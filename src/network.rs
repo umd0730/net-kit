@@ -221,8 +221,11 @@ impl Network {
 
     /// 書きかけを捨てて閉じる
     pub fn discard_watch(&mut self) {
-        self.watch_drafts
-            .remove(&self.selected_watch.unwrap_or_default());
+        // 詳細を開いていなければ、ほかの書きかけに触れない
+        if self.editing_watch {
+            self.watch_drafts
+                .remove(&self.selected_watch.unwrap_or_default());
+        }
         self.close_watch();
     }
 
@@ -235,11 +238,12 @@ impl Network {
 
 const NAME: ui::Col = ui::col("機器名", 2., 136.);
 const ADDRESS: ui::Col = ui::col("IPアドレス", 0.6, 116.);
+// 狭い幅で詳細を開いても、結果までは残す
 const PING: &[ui::Col] = &[
     ADDRESS,
-    NAME,
-    ui::col("結果", 1., 104.),
-    ui::col("応答", 0.5, 72.).right(),
+    ui::col("機器名", 2., 128.),
+    ui::col("結果", 1., 88.),
+    ui::col("応答", 0.5, 64.).right(),
     ui::col("平均（ms）", 0.6, 96.).right(),
     ui::col("最小（ms）", 0.6, 96.).right(),
     ui::col("最大（ms）", 0.6, 96.).right(),
@@ -270,11 +274,11 @@ const WATCHES: &[ui::Col] = &[
     ui::col("方法", 0.6, 88.),
 ];
 const OUTAGES: &[ui::Col] = &[
-    ui::col("通信断", 0.6, 160.),
-    NAME,
-    ui::col("復旧", 0.6, 160.),
-    ui::col("止まった時間", 0.6, 112.).right(),
-    ui::col("理由", 1.4, 120.),
+    ui::col("通信断", 0.6, 148.),
+    ui::col("機器名", 2., 180.),
+    ui::col("復旧", 0.6, 148.),
+    ui::col("止まった時間", 0.6, 100.).right(),
+    ui::col("理由", 1.4, 112.),
     ADDRESS,
 ];
 const PROFILES: &[ui::Col] = &[
@@ -547,8 +551,9 @@ impl NetKit {
         let rows = Rc::new(rows);
         let targets = ui::grouped(state.targets);
         // 欄に入りきらない宛先も、送る前に数で確かめられるようにする
-        let list =
+        let mut list =
             addr::parse_targets(&normalized(&state.fields.get("targets", cx))).unwrap_or_default();
+        list.sort_unstable();
         let entered = list.len();
         let changed = !state.sent.is_empty() && list != state.sent;
         let progress = match page {
@@ -970,7 +975,9 @@ impl NetKit {
         state.own.clear();
         state.own_mac = own_mac;
         state.targets = targets.len() as u32;
+        // 選んだ順番が違っても、同じ宛先とみなす
         state.sent = targets;
+        state.sent.sort_unstable();
         state.rounds = rounds;
         state.finished = false;
         state.received = 0;
@@ -1285,7 +1292,7 @@ impl NetKit {
         let caption = if buckets.is_empty() {
             "記録はまだありません".to_owned()
         } else if lost > 0 {
-            format!("最大 {:.2} ms　応答なし {lost}分", max / 1000.)
+            format!("最大 {:.2} ms　失敗 {lost}分", max / 1000.)
         } else {
             format!("最大 {:.2} ms", max / 1000.)
         };
@@ -1514,30 +1521,32 @@ impl NetKit {
                 }
                 // 戻して監視がなくなったら、新しい監視の書きかけにする
                 // 新しい監視の書きかけが別にあれば、消さずに両方残す。やり直せば、その監視の書きかけも戻る
-                let free = !net.watch_drafts.contains_key(&0);
+                let undone = next.is_none() && step.is_some();
+                let hidden = undone
+                    && net.watch_drafts.contains_key(&0)
+                    && net.watch_drafts.contains_key(&id);
+                let mut new = kept && editing == 0;
                 if next.is_none()
-                    && free
-                    && let Some(draft) = net.watch_drafts.remove(&id).filter(|_| kept)
+                    && !hidden
+                    && let Some(draft) = net.watch_drafts.remove(&id).filter(|_| undone)
                 {
                     net.watch_drafts.insert(0, draft);
+                    new = true;
                 }
-                // 書きかけが新しい監視のものか、一覧にある監視のものか
-                let new = editing == 0 || next.is_none() && editing == id && free;
-                let hidden = next.is_none() && editing == id && !free;
                 let message = match (&next, step) {
-                    (None, Some(_)) if kept && hidden => {
+                    (None, Some(_)) if hidden => {
                         "監視を取り消しました。やり直すと、この監視の書きかけも戻ります"
                     }
-                    (None, Some(_)) if kept && new => {
+                    (None, Some(_)) if new => {
                         "監視を取り消しました。書きかけの内容は「監視を追加」に残しています"
                     }
                     (None, Some(_)) if kept => {
                         "監視を取り消しました。書きかけの内容は、その行を開くと続きから入力できます"
                     }
-                    (_, Some(true)) if kept && new => {
+                    (_, Some(true)) if new => {
                         "元に戻しました。書きかけの内容は「監視を追加」に残しています"
                     }
-                    (_, Some(false)) if kept && new => {
+                    (_, Some(false)) if new => {
                         "やり直しました。書きかけの内容は「監視を追加」に残しています"
                     }
                     (_, Some(true)) if kept => {
@@ -1791,9 +1800,9 @@ impl NetKit {
         let (title_now, title_next) = (title("現在の設定"), title("変更後の設定"));
         let addresses = current
             .map(|n| {
-                n.addresses
+                nic_addresses(n)
                     .iter()
-                    .map(|a| format!("{}/{}", a.ip, a.prefix))
+                    .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
             })
@@ -2434,6 +2443,11 @@ pub fn apply_scan_event(state: &mut ScanState, event: ScanEvent, duplicates: boo
 /// 画面とCSVに出す日時。このPCの時刻で表す
 pub fn date(ms: i64) -> String {
     local(ms, "%Y/%m/%d %H:%M:%S")
+}
+
+/// 日付と、1/1000秒までの時刻
+pub fn moment(ms: i64) -> String {
+    local(ms, "%Y/%m/%d %H:%M:%S%.3f")
 }
 
 /// 通信の順序がわかるように、1/1000秒まで出す

@@ -144,6 +144,11 @@ const STATES: &[(Page, &str, Prepare)] = &[
     (Page::Monitor, "通信断の記録", |app, _, _| {
         app.network.history = true
     }),
+    (
+        Page::Monitor,
+        "狭い幅の通信断の記録",
+        |app, _, _| app.network.history = true,
+    ),
     (Page::Ping, "台帳から選ぶ", |app, window, cx| {
         scanned(app, Page::Ping, window, cx);
         app.network.picking_targets = true;
@@ -152,6 +157,11 @@ const STATES: &[(Page, &str, Prepare)] = &[
         scanned(app, Page::Ping, window, cx)
     }),
     (Page::Ping, "宛先の詳細", |app, window, cx| {
+        scanned(app, Page::Ping, window, cx);
+        app.network.scans.entry(Page::Ping).or_default().selected =
+            Some((Ipv4Addr::new(192, 168, 3, 51), 0));
+    }),
+    (Page::Ping, "狭い幅の詳細", |app, window, cx| {
         scanned(app, Page::Ping, window, cx);
         app.network.scans.entry(Page::Ping).or_default().selected =
             Some((Ipv4Addr::new(192, 168, 3, 51), 0));

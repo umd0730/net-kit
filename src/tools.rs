@@ -3,7 +3,7 @@ use crate::{
     app::{Fields, NetKit, Page},
     backend,
     device::normalized,
-    network::{clock, date},
+    network::{clock, moment},
     tokens::*,
     ui,
 };
@@ -562,7 +562,7 @@ impl NetKit {
                     ui::close("close-detail", cx, |app, _, _| app.tools.detail = None),
                     cx,
                 )
-                .child(ui::fact("日時", date(detail.row.at / 1000), cx))
+                .child(ui::fact("日時", moment(detail.row.at / 1000), cx))
                 .children(detail.layers.iter().map(|layer| {
                     div()
                         .child(
@@ -1203,7 +1203,7 @@ impl NetKit {
                                     LOG.iter().map(|col| col.name.to_owned()).collect(),
                                 )
                                 .chain(app.tools.comm_log.iter().map(|log| {
-                                    log.cells(hex, usize::MAX, date)
+                                    log.cells(hex, usize::MAX, moment)
                                         .iter()
                                         .map(ToString::to_string)
                                         .collect()
@@ -1311,7 +1311,7 @@ impl NetKit {
                 ui::close("close-log", cx, |app, _, _| app.tools.open_log = None),
                 cx,
             )
-            .child(ui::fact("日時", date(log.at), cx))
+            .child(ui::fact("日時", moment(log.at), cx))
             .when(!log.peer.is_empty(), |pane| {
                 pane.child(ui::fact("相手", log.peer.clone(), cx))
             })
