@@ -40,8 +40,9 @@ function Start-App {
 function Get-Parts {
     $script:root.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)
 }
+# 表の行は、列の中身をつないだ名前になる。一部だけで探すときは * を付ける
 function Find-Part([string]$name) {
-    foreach ($part in Get-Parts) { if ($part.Current.Name -eq $name -and !$part.Current.BoundingRectangle.IsEmpty) { return $part } }
+    foreach ($part in Get-Parts) { if ($part.Current.Name -like $name -and !$part.Current.BoundingRectangle.IsEmpty) { return $part } }
 }
 function Invoke-Click([string]$name) {
     $part = Wait-For { Find-Part $name } "「$name」"
@@ -95,14 +96,16 @@ Step '台帳に機器を登録する' {
     Invoke-Click '機器を追加'
     Send-Keys 'TEST-PLC{TAB}127.0.0.1{ENTER}'
     Wait-For { Test-Saved 'TEST-PLC' } '保存した機器' | Out-Null
+    Wait-For { Find-Part '*TEST-PLC*127.0.0.1*' } '台帳の行' | Out-Null
 }
 Step 'ネットワーク情報を見る' { Invoke-Click 'ネットワーク情報'; Start-Sleep 2 }
 Step 'Pingを送る' {
     Invoke-Click 'Ping'
     Invoke-Click '台帳から選ぶ'
+    Invoke-Click '*TEST-PLC*'
     Send-Keys '{ESC}'
     Invoke-Click '送信を開始'
-    Start-Sleep 2
+    Wait-For { Find-Part '127.0.0.1*TEST-PLC*' } 'Pingの結果' | Out-Null
 }
 Step 'IP設定の確認を開く' { Invoke-Click 'IP設定'; Start-Sleep 2; Invoke-Click 'IP設定を適用' }
 Step '終了する' {
@@ -112,7 +115,7 @@ Step '終了する' {
 Start-App
 Step '次の起動でも台帳が残っている' {
     Invoke-Click '管理台帳'
-    if (!(Test-Saved 'TEST-PLC')) { throw '機器がありません' }
+    Wait-For { Find-Part '*TEST-PLC*127.0.0.1*' } '台帳の行' | Out-Null
 }
 $script:app.CloseMainWindow() | Out-Null
 if (!$script:app.WaitForExit(15000)) { $script:app.Kill() }

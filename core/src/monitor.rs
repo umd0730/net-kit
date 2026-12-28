@@ -57,8 +57,8 @@ impl Shared {
         let mut from = None;
         if !w.nic.is_empty() {
             let (me, guid) = (self.clone(), w.nic.clone());
-            let nic = tokio::task::spawn_blocking(move || me.nic(&guid)).await.ok().flatten().filter(|n| n.up).ok_or("このPCのNICが切断")?;
-            from = Some(source_for(&nic, w.host).ok_or("このPCのNICにIPアドレスなし")?);
+            let nic = tokio::task::spawn_blocking(move || me.nic(&guid)).await.ok().flatten().filter(|n| n.up).ok_or("NICが切断")?;
+            from = Some(source_for(&nic, w.host).ok_or("NICにIPなし")?);
         }
         let (host, timeout) = (w.host, w.timeout_ms);
         if w.method == "tcp" {

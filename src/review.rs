@@ -565,7 +565,7 @@ fn outages() -> Vec<Outage> {
         (3, 7, None, "応答なし"),
         (2, 21, Some(2), "接続拒否"),
         (3, 55, Some(6), "応答なし"),
-        (1, 190, Some(1), "このPCのNICが切断"),
+        (1, 190, Some(1), "NICが切断"),
     ]
     .into_iter()
     .enumerate()

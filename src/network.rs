@@ -286,12 +286,12 @@ const PROFILES: &[ui::Col] = &[
     ui::col("IPアドレス", 1., 136.),
     ui::col("設備", 1., 88.),
 ];
-// 狭い幅でも、どのNICを何に変えたかまでは残す
+// 狭い幅でも、選ぶと欄に入る「変更前」までは残す
 const CHANGES: &[ui::Col] = &[
     ui::col("日時", 0.4, 128.),
     ui::col("NIC", 1., 104.),
-    ui::col("変更後", 1., 136.),
     ui::col("変更前", 1., 136.),
+    ui::col("変更後", 1., 136.),
     ui::col("設定名", 1., 136.),
 ];
 const NICS: &[ui::Col] = &[
@@ -670,19 +670,25 @@ impl NetKit {
                     })),
             )
             .child(
-                ui::control("scan-export", "CSVに保存")
-                    .disabled(export.is_empty())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        let csv =
-                            std::iter::once(columns.iter().map(|c| c.name.to_owned()).collect())
-                                .chain(
-                                    export
-                                        .iter()
-                                        .map(|row| row.iter().map(ToString::to_string).collect()),
-                                )
-                                .collect();
-                        view.save_csv(page, "調査結果.csv", csv, window, cx);
-                    })),
+                ui::control(
+                    "scan-export",
+                    if page == Page::Ports && open_only && !export.is_empty() {
+                        format!("絞り込んだ{}件をCSVに保存", ui::grouped(export.len()))
+                    } else {
+                        "CSVに保存".into()
+                    },
+                )
+                .disabled(export.is_empty())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    let csv = std::iter::once(columns.iter().map(|c| c.name.to_owned()).collect())
+                        .chain(
+                            export
+                                .iter()
+                                .map(|row| row.iter().map(ToString::to_string).collect()),
+                        )
+                        .collect();
+                    view.save_csv(page, "調査結果.csv", csv, window, cx);
+                })),
             );
         let id = match page {
             Page::Ping => "ping-results",
@@ -1932,8 +1938,8 @@ impl NetKit {
                     ui::cells([
                         local(c.at, "%Y/%m/%d %H:%M"),
                         c.nic_name.clone(),
-                        format_config(&c.after),
                         format_config(&c.before),
+                        format_config(&c.after),
                         c.label.clone(),
                     ])
                 })
@@ -2067,6 +2073,15 @@ impl NetKit {
             let form = ip_form(&config, None);
             self.network.ip_base = Some(form.clone());
             self.put_ip_form(form, window, cx);
+        }
+    }
+
+    /// 適用前の確認を閉じる。開いていなければ、打ちかけの値を現在の設定に戻す
+    pub fn reset_ip_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.network.ip_asking.take().is_none()
+            && let Some(base) = self.network.ip_base.clone()
+        {
+            self.change_ip_form(base, window, cx);
         }
     }
 

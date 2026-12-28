@@ -50,14 +50,17 @@ pub fn toned(text: impl Into<SharedString>, tone: Tone) -> Cell {
 pub type Cells = Vec<Cell>;
 pub type RowClick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
+/// 押せる行にする。label は読み上げに使う名前
 pub fn activate(
     row: Stateful<Div>,
+    label: impl Into<SharedString>,
     focus_color: Hsla,
     action: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let action = Rc::new(action);
     let click = action.clone();
     row.role(Role::Button)
+        .aria_label(label)
         .focusable()
         .tab_stop(true)
         .cursor_pointer()
@@ -180,6 +183,7 @@ pub fn field_if(
     labeled(
         label,
         Input::new(input)
+            .aria_label(label)
             .h(px(HEIGHT_CONTROL))
             .w_full()
             .when(!enabled, |input| input.bg(cx.theme().sidebar))
@@ -342,6 +346,7 @@ pub fn picker<T: 'static>(
                     .map(|index| {
                         let choice = &choices[index];
                         let (pick, at) = (pick.clone(), cursor.clone());
+                        let name = choice.label.clone();
                         div()
                             .id(index)
                             .role(Role::Button)
@@ -368,6 +373,7 @@ pub fn picker<T: 'static>(
                                     .child(choice.label.clone()),
                             )
                             .when(choice.chosen, |row| row.child("選択中"))
+                            .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
                             .on_click(move |_, window, cx| {
                                 at.set(index);
                                 pick(index, window, cx);
@@ -921,7 +927,14 @@ impl Table {
                                     })
                                     .when_some(click.clone(), |row, click| {
                                         let (state, at) = (state.clone(), key(index));
+                                        let texts =
+                                            rows[index].iter().map(|cell| cell.text.as_ref());
+                                        let label = texts
+                                            .filter(|text| !text.is_empty())
+                                            .collect::<Vec<_>>()
+                                            .join("、");
                                         row.role(Role::Button)
+                                            .aria_label(label)
                                             .cursor_pointer()
                                             .when(selected != Some(index), |row| {
                                                 row.hover(move |s| s.bg(hover))

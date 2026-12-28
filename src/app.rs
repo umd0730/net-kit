@@ -629,7 +629,7 @@ impl NetKit {
             Page::Monitor => self.network.discard_watch(),
             Page::Capture => self.tools.detail = None,
             Page::Comm => self.tools.open_log = None,
-            Page::Ip => self.network.ip_asking = None,
+            Page::Ip => self.reset_ip_form(window, cx),
             Page::Nic => self.network.open_nic = None,
             page => {
                 if let Some(scan) = self.network.scans.get_mut(&page) {
@@ -734,7 +734,9 @@ impl NetKit {
                         let open = ui::row_callback(cx, move |view, _, window, cx| {
                             view.go(page, window, cx)
                         });
-                        ui::activate(row, cx.theme().ring, move |window, cx| open(0, window, cx))
+                        ui::activate(row, page.title(), cx.theme().ring, move |window, cx| {
+                            open(0, window, cx)
+                        })
                     }))
             }))
     }

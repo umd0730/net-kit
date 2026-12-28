@@ -132,7 +132,7 @@ impl Comm {
             }
             "udp" => {
                 let to = match spec.host { Some(h) if spec.port > 0 => Some(SocketAddr::from((h, spec.port))), Some(_) => return Err(Error::invalid("相手のポートを1〜65535で入力してください")), None => None };
-                if to.is_none() && spec.local_port == 0 { return Err(Error::invalid("相手のIPアドレスか、自分のポートを入力してください")) }
+                if to.is_none() && spec.local_port == 0 { return Err(Error::invalid("相手のIPアドレスか、待ち受けるポートを入力してください")) }
                 let s = Arc::new(UdpSocket::bind(bind).await?);
                 s.set_broadcast(true)?;
                 add(Way::Udp(s.clone(), to));
