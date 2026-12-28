@@ -1,5 +1,5 @@
 //! NIC の IP 設定の検査と、netsh に渡す命令の組み立て。
-use crate::addr::{mask, mask_addr, same_subnet};
+use crate::addr::{mask, mask_addr, prefix_of, same_subnet};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -8,6 +8,34 @@ use std::net::Ipv4Addr;
 pub struct Cidr {
     pub ip: Ipv4Addr,
     pub prefix: u8,
+}
+
+/// 複数のIPv4アドレスに、共通または対応するマスクを付ける。
+pub fn parse_addresses(addresses: &str, masks: Option<&str>) -> std::result::Result<Vec<Cidr>, (&'static str, &'static str)> {
+    fn words(text: &str) -> impl Iterator<Item = &str> {
+        text.split(|c: char| c.is_whitespace() || matches!(c, ',' | '、')).filter(|w| !w.is_empty())
+    }
+    let Some(masks) = masks else {
+        return words(addresses).map(|word| {
+            let bad = ("addresses", "IPアドレスは 192.168.1.10/24 の形で入力してください");
+            let (ip, prefix) = word.split_once('/').ok_or(bad)?;
+            let prefix = prefix.parse::<u8>().ok().filter(|p| (1..=32).contains(p)).ok_or(bad)?;
+            Ok(Cidr { ip: ip.parse().map_err(|_| bad)?, prefix })
+        }).collect();
+    };
+    let ips = words(addresses).map(str::parse::<Ipv4Addr>).collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| ("addresses", "IPアドレスは 192.168.1.10 の形で入力してください"))?;
+    if ips.is_empty() { return Ok(vec![]) }
+    let prefixes = words(masks).map(|word| {
+        word.parse().ok().and_then(prefix_of).filter(|p| *p > 0)
+            .ok_or(("masks", "サブネットマスクは 255.255.255.0 の形で入力してください"))
+    }).collect::<std::result::Result<Vec<_>, _>>()?;
+    if prefixes.len() != 1 && prefixes.len() != ips.len() {
+        return Err(("masks", "共通のマスクを1つ、またはIPアドレスごとに1つ入力してください"));
+    }
+    Ok(ips.into_iter().enumerate().map(|(i, ip)| Cidr {
+        ip, prefix: prefixes[if prefixes.len() == 1 { 0 } else { i }],
+    }).collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +141,15 @@ mod tests {
     }
     fn dhcp() -> IpConfig {
         IpConfig { dhcp: true, addresses: vec![], gateways: vec![], dns_auto: true, dns: vec![] }
+    }
+
+    #[test]
+    fn mask_and_cidr_agree() {
+        let cidr = parse_addresses("192.168.3.100/24, 192.168.4.5/16", None).unwrap();
+        let dotted = parse_addresses("192.168.3.100, 192.168.4.5", Some("255.255.255.0, 255.255.0.0")).unwrap();
+        assert_eq!(cidr, dotted);
+        assert!(parse_addresses("192.168.3.100", Some("255.0.255.0")).is_err());
+        assert!(parse_addresses("192.168.3.100", Some("")).is_err());
     }
 
     #[test]

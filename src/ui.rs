@@ -6,6 +6,8 @@ use gpui_component::{
     button::{Button, ButtonGroup, ButtonVariants},
     input::{Input, InputState},
     popover::Popover,
+    searchable_list::{SearchableListDelegate, SearchableListItem},
+    select::{Select, SelectState},
     tooltip::Tooltip,
 };
 use std::{cell::Cell as Slot, collections::HashMap, fmt, rc::Rc};
@@ -23,6 +25,20 @@ pub enum Tone {
 pub struct Cell {
     pub text: SharedString,
     pub tone: Tone,
+    tip: Option<Rc<Tip>>,
+}
+
+/// 重ねたときに、見出しの下へ1行ずつ出す中身
+struct Tip {
+    title: SharedString,
+    lines: Vec<(SharedString, SharedString)>,
+}
+
+impl Cell {
+    pub fn tip(mut self, title: SharedString, lines: Vec<(SharedString, SharedString)>) -> Self {
+        self.tip = Some(Rc::new(Tip { title, lines }));
+        self
+    }
 }
 
 impl<T: Into<SharedString>> From<T> for Cell {
@@ -30,6 +46,7 @@ impl<T: Into<SharedString>> From<T> for Cell {
         Self {
             text: text.into(),
             tone: Tone::Plain,
+            tip: None,
         }
     }
 }
@@ -44,6 +61,7 @@ pub fn toned(text: impl Into<SharedString>, tone: Tone) -> Cell {
     Cell {
         text: text.into(),
         tone,
+        tip: None,
     }
 }
 
@@ -138,6 +156,89 @@ pub fn control(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butt
     Button::new(id).outline().h(px(HEIGHT_CONTROL)).label(label)
 }
 
+pub fn icon_control(
+    id: &'static str,
+    icon: gpui_component::IconName,
+    label: &'static str,
+) -> Button {
+    Button::new(id)
+        .outline()
+        .icon(icon)
+        .accessibility_label(label)
+        .tooltip(label)
+        .w(px(HEIGHT_CONTROL))
+        .h(px(HEIGHT_CONTROL))
+}
+
+pub fn summary<const N: usize>(metrics: [(&'static str, Cell); N], cx: &App) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(HEIGHT_BAR))
+        .px_2()
+        .gap_6()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .children(metrics.into_iter().map(|(label, value)| {
+            div()
+                .flex()
+                .flex_none()
+                .items_baseline()
+                .gap_2()
+                .child(div().text_color(cx.theme().muted_foreground).child(label))
+                .child(
+                    div()
+                        .text_color(tone(value.tone, cx))
+                        .text_size(px(TEXT_HEADING))
+                        .font_weight(FontWeight::BOLD)
+                        .child(value.text),
+                )
+        }))
+}
+
+pub fn search_select<D: SearchableListDelegate>(
+    id: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    width: f32,
+    state: &Entity<SelectState<D>>,
+) -> Div
+where
+    <D::Item as SearchableListItem>::Value: Clone + PartialEq,
+{
+    labeled(
+        label,
+        Select::new(state)
+            .id(id)
+            .accessibility_label(label)
+            .search_placeholder(placeholder)
+            .menu_width(px(width.max(WIDTH_FIELD_MD) + 2. * SPACING_6))
+            .menu_max_h(px(WIDTH_FIELD_LG))
+            .placeholder("すべて")
+            .empty(|_, cx| {
+                div()
+                    .p_2()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("一致する候補がありません")
+            })
+            .w(px(width))
+            .h(px(HEIGHT_CONTROL)),
+    )
+}
+
+pub fn packet_mark(proto: netkit_core::packet::Proto, cx: &App) -> Hsla {
+    use netkit_core::packet::Proto;
+    let color = match proto {
+        Proto::Arp => COLOR_PACKET_ARP,
+        Proto::Icmp => COLOR_PACKET_ICMP,
+        Proto::Tcp => COLOR_PACKET_TCP,
+        Proto::Udp => COLOR_PACKET_UDP,
+        Proto::Other => COLOR_TEXT_MUTED,
+    };
+    color.get(cx.theme().mode.is_dark())
+}
+
 pub fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id).primary().h(px(HEIGHT_CONTROL)).label(label)
 }
@@ -168,20 +269,26 @@ pub fn on_enter<T: 'static>(
     }))
 }
 
-pub fn field(label: &'static str, input: &Entity<InputState>, width: f32, cx: &App) -> Div {
+pub fn field(
+    label: impl Into<SharedString>,
+    input: &Entity<InputState>,
+    width: f32,
+    cx: &App,
+) -> Div {
     field_if(label, input, width, true, cx)
 }
 
 /// 使わない間も場所を空けておく入力欄
 pub fn field_if(
-    label: &'static str,
+    label: impl Into<SharedString>,
     input: &Entity<InputState>,
     width: f32,
     enabled: bool,
     cx: &App,
 ) -> Div {
+    let label = label.into();
     labeled(
-        label,
+        label.clone(),
         Input::new(input)
             .aria_label(label)
             .h(px(HEIGHT_CONTROL))
@@ -192,12 +299,12 @@ pub fn field_if(
     .w(px(width))
 }
 
-pub fn labeled(label: &'static str, control: impl IntoElement) -> Div {
+pub fn labeled(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().whitespace_nowrap().child(label))
+        .child(div().whitespace_nowrap().child(label.into()))
         .child(control)
 }
 
@@ -382,7 +489,8 @@ pub fn picker<T: 'static>(
                     .collect::<Vec<_>>()
             })
             .track_scroll(&scroll)
-            .w(px(WIDTH_FIELD_LG))
+            // 30文字を超える機器名も最後まで読める幅
+            .w(px(WIDTH_FIELD_LG + WIDTH_FIELD_MD))
             .h(px(HEIGHT_CONTROL * count.min(ROWS) as f32))
         });
     // 一覧の中のキー操作を、入力欄の Enter や表の矢印として扱わせない
@@ -560,10 +668,32 @@ fn layout(cols: &[Col], full: f32, room: f32) -> Vec<f32> {
         start += width;
     }
     let before = widths[..widths.len() - 1].iter().sum::<f32>();
+    // 右にそろえた列は、広げると数の位置が動くので元の幅のままにする
+    let right = cols[widths.len() - 1].right;
     if let Some(last) = widths.last_mut() {
-        *last = room - before;
+        let rest = room - before;
+        *last = if right { last.min(rest) } else { rest };
     }
     widths
+}
+
+fn tip_lines(tip: &Tip) -> Div {
+    const ROWS: usize = 20;
+    let rest = tip.lines.len().saturating_sub(ROWS);
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().font_weight(FontWeight::BOLD).child(tip.title.clone()))
+        .children(tip.lines.iter().take(ROWS).map(|(name, value)| {
+            div()
+                .flex()
+                .justify_between()
+                .gap_4()
+                .child(name.clone())
+                .child(value.clone())
+        }))
+        .when(rest > 0, |list| list.child(format!("ほか {rest}件")))
 }
 
 fn line(row: &[Cell], cols: &[Col], widths: &[f32], cx: &App) -> Div {
@@ -575,7 +705,7 @@ fn line(row: &[Cell], cols: &[Col], widths: &[f32], cx: &App) -> Div {
         .children(row.iter().zip(cols).zip(widths).enumerate().map(
             |(index, ((cell, col), width))| {
                 let text = cell.text.clone();
-                let last = index + 1 == widths.len();
+                let last = index + 1 == widths.len() && !col.right;
                 div()
                     .id(index)
                     .min_w_0()
@@ -586,8 +716,15 @@ fn line(row: &[Cell], cols: &[Col], widths: &[f32], cx: &App) -> Div {
                     .when(col.right, |cell| cell.text_right())
                     .text_color(tone(cell.tone, cx))
                     .child(cell.text.clone())
-                    .when(text.chars().count() > 5, |cell| {
-                        cell.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                    .map(|element| match cell.tip.clone() {
+                        Some(tip) => element.tooltip(move |window, cx| {
+                            let tip = tip.clone();
+                            Tooltip::element(move |_, _| tip_lines(&tip)).build(window, cx)
+                        }),
+                        None if text.chars().count() > 5 => element.tooltip(move |window, cx| {
+                            Tooltip::new(text.clone()).build(window, cx)
+                        }),
+                        None => element,
                     })
             },
         ))
@@ -712,6 +849,8 @@ pub struct Table {
     follow: Option<(usize, bool)>,
     keys: Option<Rc<Vec<u64>>>,
     moved: Option<RowClick>,
+    action: Option<(f32, Rc<dyn Fn(usize) -> Button>)>,
+    row_marks: Vec<Hsla>,
 }
 
 pub fn table(id: &'static str, cols: &'static [Col], rows: Rc<Vec<Cells>>) -> Table {
@@ -727,6 +866,8 @@ pub fn table(id: &'static str, cols: &'static [Col], rows: Rc<Vec<Cells>>) -> Ta
         follow: None,
         keys: None,
         moved: None,
+        action: None,
+        row_marks: Vec::new(),
     }
 }
 
@@ -777,6 +918,16 @@ impl Table {
         self
     }
 
+    pub fn action(mut self, width: f32, render: impl Fn(usize) -> Button + 'static) -> Self {
+        self.action = Some((width, Rc::new(render)));
+        self
+    }
+
+    pub fn row_marks(mut self, marks: Vec<Hsla>) -> Self {
+        self.row_marks = marks;
+        self
+    }
+
     pub fn render(self, window: &mut Window, cx: &mut App) -> Div {
         let state = if let Some(state) = cx.default_global::<Tables>().states.get(self.id) {
             state.clone()
@@ -814,13 +965,24 @@ impl Table {
         let accent = cx.theme().accent;
         let ring = cx.theme().ring;
         let following = self.follow.is_some();
-        let full = room(window) - if self.beside { WIDTH_PANE } else { 0. };
+        let action_width = self.action.as_ref().map_or(0., |(width, _)| *width);
+        let full = room(window) - action_width - if self.beside { WIDTH_PANE } else { 0. };
         // 入りきらない後ろの列は出さない。残りの列の文字を読めるようにする
         let widths = layout(
             self.cols,
             full,
-            full - if self.pane { WIDTH_PANE } else { 0. },
+            // 詳細を開いている間、行末の操作は詳細の側に置く
+            full + if self.pane {
+                action_width - WIDTH_PANE
+            } else {
+                0.
+            },
         );
+        let (action, action_width) = if self.pane {
+            (None, 0.)
+        } else {
+            (self.action.clone(), action_width)
+        };
         let cols = &self.cols[..widths.len()];
         let Self {
             rows,
@@ -828,6 +990,7 @@ impl Table {
             selected,
             keys,
             moved,
+            row_marks,
             ..
         } = self;
         let count = rows.len();
@@ -867,6 +1030,9 @@ impl Table {
             .on_key_down({
                 let (state, click, key) = (state.clone(), click.clone(), key.clone());
                 move |event, window, cx| {
+                    if !state.focus.is_focused(window) {
+                        return;
+                    }
                     let page = 10;
                     let last = count.saturating_sub(1);
                     let next = match event.keystroke.key.as_str() {
@@ -897,7 +1063,10 @@ impl Table {
                 }
             })
             .child(
-                line(&header, cols, &widths, cx)
+                div()
+                    .flex()
+                    .child(line(&header, cols, &widths, cx).flex_1().min_w_0())
+                    .child(div().w(px(action_width)).flex_none())
                     .flex_none()
                     .font_weight(FontWeight::BOLD)
                     .border_b_1()
@@ -917,8 +1086,37 @@ impl Table {
                     uniform_list(self.id, count, move |range, _, cx| {
                         range
                             .map(|index| {
-                                line(&rows[index], cols, &widths, cx)
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .relative()
                                     .id(index)
+                                    .w_full()
+                                    .h(px(HEIGHT_ROW))
+                                    .child(line(&rows[index], cols, &widths, cx).flex_1().min_w_0())
+                                    // ui-original: パケットの種類を、背景の選択色を変えずに行頭の印で見分けられるようにする。
+                                    .when_some(row_marks.get(index).copied(), |row, color| {
+                                        row.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top_0()
+                                                .bottom_0()
+                                                .w(px(SPACING_1))
+                                                .bg(color),
+                                        )
+                                    })
+                                    .when_some(action.as_ref(), |row, (width, render)| {
+                                        row.child(
+                                            div()
+                                                .id("row-action")
+                                                .flex_none()
+                                                .w(px(*width))
+                                                .px_2()
+                                                .on_click(|_, _, cx| cx.stop_propagation())
+                                                .child(render(index)),
+                                        )
+                                    })
                                     .border_b_1()
                                     .border_color(border)
                                     .when(selected == Some(index), |row| row.bg(accent))
@@ -998,6 +1196,13 @@ mod tests {
         // 3列目の途中までしか入らないので、3列目が残りを使う
         assert_eq!(layout(COLS, 900., 620.), [200., 300., 120.]);
         assert_eq!(layout(COLS, 900., 590.), [200., 390.]);
+        // 右にそろえた列が最後に残っても、数の位置は動かない
+        const NUMBERS: &[Col] = &[
+            col("a", 1., 100.),
+            col("b", 1., 100.).right(),
+            col("c", 1., 100.),
+        ];
+        assert_eq!(layout(NUMBERS, 600., 480.), [200., 200.]);
         // どんなに狭くても1列は出す
         assert_eq!(layout(COLS, 50., 50.), [50.]);
     }

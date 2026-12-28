@@ -33,6 +33,12 @@
   --color-danger: light-dark(oklch(0.52 0.19 27), oklch(0.77 0.125 27)); /* 通信断、失敗、入力エラー */
   --color-warning: light-dark(oklch(0.49 0.1 65), oklch(0.82 0.115 80)); /* 注意 */
 
+  /* パケット一覧の行頭。種類の文字と併用する */
+  --color-packet-arp: light-dark(oklch(0.55 0.09 64), oklch(0.76 0.10 75));
+  --color-packet-icmp: light-dark(oklch(0.53 0.13 310), oklch(0.74 0.12 310));
+  --color-packet-tcp: light-dark(oklch(0.53 0.12 246), oklch(0.74 0.11 246));
+  --color-packet-udp: light-dark(oklch(0.52 0.08 160), oklch(0.74 0.10 160));
+
   /* ---------- 文字 ---------- */
   --text-body: 0.875rem; /* 14px 本文、表、操作部品 */
   --text-heading: 1rem; /* 16px 画面名、領域の見出し */

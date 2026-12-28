@@ -11,6 +11,20 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// 空白で区切ったり連結したりした固定桁の数を、1バイトずつ読み取る。
+pub fn parse_bytes(text: &str, radix: u32) -> Option<Vec<u8>> {
+    let width = match radix { 2 => 8, 16 => 2, _ => return None };
+    let compact = text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    if !compact.is_ascii() || !compact.len().is_multiple_of(width) { return None }
+    compact.as_bytes().chunks(width)
+        .map(|digits| {
+            if !digits.iter().all(u8::is_ascii_hexdigit) { return None }
+            u8::from_str_radix(std::str::from_utf8(digits).ok()?, radix).ok()
+        })
+        .collect()
+}
+
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Spec {
@@ -202,6 +216,14 @@ mod tests {
         }
     }
     fn free_port() -> u16 { std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() }
+
+    #[test]
+    fn binary_and_hex_are_byte_aligned() {
+        assert_eq!(parse_bytes("00000010 11111111", 2), Some(vec![2, 255]));
+        assert_eq!(parse_bytes("02 FF", 16), Some(vec![2, 255]));
+        assert_eq!(parse_bytes("0000001", 2), None);
+        assert_eq!(parse_bytes("00000012", 2), None);
+    }
 
     #[tokio::test]
     async fn server_and_client_talk() {

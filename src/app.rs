@@ -8,7 +8,9 @@ use crate::{
     ui,
 };
 use gpui::{prelude::*, *};
-use gpui_component::{ActiveTheme, Selectable, input::InputState, popover::Popover};
+use gpui_component::{
+    ActiveTheme, Disableable, Selectable, WindowExt, input::InputState, popover::Popover,
+};
 use netkit_core::{
     Error, Result,
     os::{self, Nic},
@@ -137,6 +139,18 @@ impl Fields {
         ui::field_if(label, input, width, enabled, cx)
     }
 
+    pub fn entity(
+        &mut self,
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<InputState> {
+        self.0
+            .entry(key)
+            .or_insert_with(|| ui::input("", window, cx))
+            .clone()
+    }
+
     pub fn get(&self, key: &'static str, cx: &App) -> SharedString {
         self.0
             .get(key)
@@ -244,10 +258,11 @@ pub struct NetKit {
     notices: HashMap<Page, Notice>,
     pub dark: bool,
     pub picking_nic: bool,
+    pub picking_ip_nic: bool,
     pub focus: FocusHandle,
     /// IP設定を適用する前の確認の「キャンセル」
     pub ip_cancel: FocusHandle,
-    closing: bool,
+    pub(crate) closing: bool,
 }
 
 impl NetKit {
@@ -280,6 +295,7 @@ impl NetKit {
             notices: HashMap::new(),
             dark: false,
             picking_nic: false,
+            picking_ip_nic: false,
             focus,
             ip_cancel: cx.focus_handle(),
             closing: false,
@@ -368,6 +384,7 @@ impl NetKit {
     pub fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         self.picking_nic = false;
+        self.picking_ip_nic = false;
         self.network.picking_targets = false;
         self.tools.picking_peer = false;
         match page {
@@ -497,8 +514,15 @@ impl NetKit {
         .detach();
     }
 
+    pub fn has_drafts(&self, cx: &App) -> bool {
+        self.devices.has_draft(cx) || self.has_network_drafts(cx)
+    }
+
     fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.devices.saving || self.network.applying || self.tools.starting_capture {
+        if self.closing || window.has_active_dialog(cx) {
+            return false;
+        }
+        if self.devices.saving || self.network.busy() || self.tools.starting_capture {
             self.status(
                 self.page,
                 "処理が終わってからウィンドウを閉じてください",
@@ -515,18 +539,21 @@ impl NetKit {
             || self.backend.monitor.running() > 0
             || self.backend.comm.running() > 0
             || self.network.has_runs();
-        if !running {
+        let drafts = self.has_drafts(cx);
+        if !running && !drafts {
             return true;
         }
-        if self.closing {
-            return false;
-        }
+        let message = match (running, drafts) {
+            (true, true) => "実行中の処理が止まり、保存していない入力とキャプチャは消えます。",
+            (true, false) => "実行中の処理が止まり、保存していないキャプチャは消えます。",
+            _ => "保存していない入力は消えます。",
+        };
         self.closing = true;
         let answer = window.prompt(
             PromptLevel::Warning,
             "Net-Kit を終了しますか？",
-            Some("実行中の処理が止まり、保存していないキャプチャは消えます。"),
-            &["キャンセル", "止めて終了"],
+            Some(message),
+            &["キャンセル", "終了"],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -549,7 +576,17 @@ impl NetKit {
         self.nics = list;
     }
 
-    fn nic_picker(&self, label: String, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn nic_picker(
+        &self,
+        in_ip: bool,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let open = if in_ip {
+            self.picking_ip_nic
+        } else {
+            self.picking_nic
+        };
         let entity = cx.entity();
         let (accent, ring) = (cx.theme().accent, cx.theme().ring);
         let nics = self
@@ -571,55 +608,62 @@ impl NetKit {
                 )
             })
             .collect::<Vec<_>>();
-        Popover::new("nic-popover")
-            .open(self.picking_nic)
-            .on_open_change(cx.listener(|view, open, _, cx| {
+        Popover::new(if in_ip {
+            "ip-nic-popover"
+        } else {
+            "nic-popover"
+        })
+        .open(open)
+        .on_open_change(cx.listener(move |view, open, _, cx| {
+            if in_ip {
+                view.picking_ip_nic = *open;
+            } else {
                 view.picking_nic = *open;
-                cx.notify();
-            }))
-            .trigger_style(StyleRefinement::default().w_full())
-            .trigger(
-                ui::control("nic-picker", label)
-                    .w_full()
-                    .when(self.picking_nic, |button| {
-                        button.bg(accent).border_color(ring)
-                    }),
-            )
-            .content(move |_, _, _| {
-                let list = nics.iter().map(|(guid, label, selected)| {
-                    let (guid, entity) = (guid.clone(), entity.clone());
-                    // 選ぶ一覧の見た目を、宛先や送り先の一覧とそろえる
-                    ui::control(format!("select-nic-{guid}"), "")
-                        .accessibility_label(label.clone())
-                        .selected(*selected)
-                        .when(*selected, |button| button.bg(accent).border_color(ring))
-                        .child(
-                            div()
-                                .flex()
-                                .justify_between()
-                                .gap_4()
-                                .w_full()
-                                .child(label.clone())
-                                .when(*selected, |row| row.child("選択中")),
-                        )
-                        .on_click(move |_, window, cx| {
-                            entity.update(cx, |view, cx| {
-                                view.nic = Some(guid.clone());
-                                view.picking_nic = false;
-                                view.start_ip_form(window, cx);
-                                cx.notify();
-                            });
-                        })
-                });
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when(nics.is_empty(), |menu| {
-                        menu.child("このPCにNICが見つかりません")
+            }
+            cx.notify();
+        }))
+        .trigger_style(StyleRefinement::default().w_full())
+        .trigger(
+            ui::control("nic-picker", label)
+                .w_full()
+                .when(open, |button| button.bg(accent).border_color(ring)),
+        )
+        .content(move |_, _, _| {
+            let list = nics.iter().map(|(guid, label, selected)| {
+                let (guid, entity) = (guid.clone(), entity.clone());
+                // 選ぶ一覧の見た目を、宛先や送り先の一覧とそろえる
+                ui::control(format!("select-nic-{guid}"), "")
+                    .accessibility_label(label.clone())
+                    .selected(*selected)
+                    .when(*selected, |button| button.bg(accent).border_color(ring))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap_4()
+                            .w_full()
+                            .child(label.clone())
+                            .when(*selected, |row| row.child("選択中")),
+                    )
+                    .on_click(move |_, window, cx| {
+                        entity.update(cx, |view, cx| {
+                            view.nic = Some(guid.clone());
+                            view.picking_nic = false;
+                            view.picking_ip_nic = false;
+                            view.start_ip_form(window, cx);
+                            cx.notify();
+                        });
                     })
-                    .children(list)
-            })
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when(nics.is_empty(), |menu| {
+                    menu.child("このPCにNICが見つかりません")
+                })
+                .children(list)
+        })
     }
 
     /// 開いている詳細を閉じ、入力途中の値を捨てる
@@ -627,7 +671,7 @@ impl NetKit {
         match self.page {
             Page::Ledger => self.devices.discard(),
             Page::Monitor => self.network.discard_watch(),
-            Page::Capture => self.tools.detail = None,
+            Page::Capture => self.close_packet_detail(),
             Page::Comm => self.tools.open_log = None,
             Page::Ip => self.reset_ip_form(window, cx),
             Page::Nic => self.network.open_nic = None,
@@ -700,8 +744,23 @@ impl NetKit {
                     .text_color(cx.theme().muted_foreground)
                     .child("調査に使うNIC"),
             )
-            .child(self.nic_picker(label, cx))
+            .child(self.nic_picker(false, label, cx))
             .child(div().text_color(cx.theme().muted_foreground).child(address))
+            .when(cfg!(any(windows, feature = "review")), |sidebar| {
+                let admin = netkit_core::os::is_admin();
+                sidebar.child(
+                    ui::control(
+                        "admin-restart",
+                        if admin {
+                            "管理者で実行中"
+                        } else {
+                            "管理者として起動"
+                        },
+                    )
+                    .disabled(admin)
+                    .on_click(cx.listener(|app, _, window, cx| app.restart_elevated(window, cx))),
+                )
+            })
             .children(Page::GROUPS.iter().map(|(name, pages)| {
                 div()
                     .flex()
@@ -755,17 +814,19 @@ impl Render for NetKit {
             Page::Nic => self.nic_screen(window, cx),
         };
         let notice = self.notices.get(&self.page).cloned().or_else(|| {
-            if self.page != Page::Monitor {
-                return None;
-            }
-            self.monitor_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .map(|message| Notice {
-                    message: message.into(),
-                    error: true,
-                })
+            let message = match self.page {
+                Page::Capture => self.tools.capture.as_ref()?.status().ended,
+                Page::Monitor => self
+                    .monitor_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                _ => None,
+            };
+            message.map(|message| Notice {
+                message: message.into(),
+                error: true,
+            })
         });
         div()
             .relative()
@@ -802,8 +863,13 @@ impl Render for NetKit {
                                     .child(self.page.title()),
                             )
                             .child(
-                                ui::control(
+                                ui::icon_control(
                                     "theme",
+                                    if self.dark {
+                                        gpui_component::IconName::Sun
+                                    } else {
+                                        gpui_component::IconName::Moon
+                                    },
                                     if self.dark {
                                         "明るい配色"
                                     } else {
