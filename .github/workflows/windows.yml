@@ -1,0 +1,49 @@
+name: windows
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # 実際の NIC を読み書きして確かめる
+  network:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            src-tauri/target
+          key: core-${{ hashFiles('src-tauri/Cargo.lock') }}
+      - run: cargo test -p netkit-core
+      - name: 試験用のNICを用意する
+        run: |
+          New-VMSwitch -Name netkit-test -SwitchType Internal
+          Get-NetAdapter | Format-Table Name, InterfaceDescription, Status, ifIndex
+          "NETKIT_TEST_NIC=vEthernet (netkit-test)" >> $env:GITHUB_ENV
+      - name: ドライバーなしの試験
+        run: |
+          New-NetFirewallRule -DisplayName netkit-test -Direction Inbound -Action Allow | Out-Null
+          cargo test -p netkit-core --test windows -- --ignored --nocapture --test-threads=1 --skip npcap
+      - name: Npcap を入れる
+        # 無償版で無人インストールに対応する最後の版。試験だけに使い、製品には入れない
+        run: |
+          $f = "$env:RUNNER_TEMP\npcap.exe"
+          Invoke-WebRequest https://npcap.com/dist/npcap-0.96.exe -OutFile $f
+          $s = Get-AuthenticodeSignature $f
+          $s | Format-List Status, SignerCertificate
+          if ($s.Status -ne "Valid") { throw "署名を確認できません" }
+          Start-Process $f -ArgumentList "/S", "/winpcap_mode=no" -Wait
+          Get-ChildItem C:\Windows\System32\Npcap
+      - name: Npcap を使う試験
+        run: cargo test -p netkit-core --test windows -- --ignored --nocapture --test-threads=1 npcap
