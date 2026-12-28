@@ -2,6 +2,7 @@ name: windows
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 permissions:
   contents: read
@@ -41,6 +42,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: タグと Cargo.toml の版が同じか確かめる
+        if: github.ref_type == 'tag'
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'net-kit' }).version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "タグは $env:GITHUB_REF_NAME ですが、Cargo.toml の版は $version です" }
       - uses: actions/cache@v4
         with:
           path: |
@@ -86,3 +92,28 @@ jobs:
           Start-Sleep 5
           if (Test-Path (Join-Path $env:NETKIT_DIR 'net-kit.exe')) { throw '本体が残っています' }
           if (!(Test-Path "$env:LOCALAPPDATA\jp.netkit.desktop\net-kit.db")) { throw '台帳が消えています' }
+  # v で始まるタグを push したとき、試験を通ったインストーラーを配る。説明文にはタグのメッセージを使う
+  release:
+    if: github.ref_type == 'tag'
+    needs: [network, app]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer
+          path: installer-file
+      - run: |
+          # checkout はタグのメッセージを取ってこない
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.md
+          (cd installer-file && printf '\nSHA-256\n\n```\n%s\n```\n' "$(sha256sum *-setup.exe)") >> notes.md
+          gh release create "$GITHUB_REF_NAME" installer-file/*-setup.exe --verify-tag --title "Net-Kit ${GITHUB_REF_NAME#v}" --notes-file notes.md
