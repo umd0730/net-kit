@@ -8,24 +8,24 @@ permissions:
 concurrency:
   group: windows-${{ github.ref }}
   cancel-in-progress: true
+defaults:
+  run:
+    shell: pwsh
 jobs:
   # 実際の NIC を読み書きして確かめる
   network:
     runs-on: windows-2022
     timeout-minutes: 30
-    defaults:
-      run:
-        shell: pwsh
-        working-directory: src-tauri
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
-            src-tauri/target
-          key: core-${{ hashFiles('src-tauri/Cargo.lock') }}
-      - run: cargo test -p netkit-core
+            target
+          key: core-${{ hashFiles('Cargo.lock') }}
+      - run: rustup update stable --no-self-update
+      - run: cargo test --locked -p netkit-core
       - name: 試験用のNICを用意する
         run: |
           New-VMSwitch -Name netkit-test -SwitchType Internal
@@ -34,32 +34,30 @@ jobs:
       - name: ドライバーなしの試験
         run: |
           New-NetFirewallRule -DisplayName netkit-test -Direction Inbound -Action Allow | Out-Null
-          cargo test -p netkit-core --test windows -- --ignored --nocapture --test-threads=1 --skip npcap
+          cargo test --locked -p netkit-core --test windows -- --ignored --nocapture --test-threads=1 --skip npcap
   # インストーラーを作り、入れて、起動して、画面から操作し、削除するところまで確かめる
   app:
     runs-on: windows-2022
     timeout-minutes: 45
-    defaults:
-      run:
-        shell: pwsh
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
-            src-tauri/target
-          key: app-${{ hashFiles('src-tauri/Cargo.lock') }}
-      - run: npm ci
-      - run: npm run app:build
+            target
+          key: app-${{ hashFiles('Cargo.lock') }}
+      - run: rustup update stable --no-self-update
+      - name: NSIS を用意する
+        run: if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+      - name: インストーラーを作る
+        run: |
+          Remove-Item target\release\*-setup.exe -ErrorAction SilentlyContinue
+          ./installer/build.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: installer
-          path: src-tauri/target/release/bundle/nsis/*.exe
+          path: target/release/*-setup.exe
           if-no-files-found: error
       - name: 試験用のNICを用意する
         run: |
@@ -67,15 +65,15 @@ jobs:
           New-NetFirewallRule -DisplayName netkit-test -Direction Inbound -Action Allow | Out-Null
       - name: インストールする
         run: |
-          $setup = Get-Item src-tauri/target/release/bundle/nsis/*.exe
+          $setup = Get-Item target/release/*-setup.exe
           $p = Start-Process $setup -ArgumentList /S -Wait -PassThru
           if ($p.ExitCode) { throw "インストーラーの終了コード $($p.ExitCode)" }
           $app = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -eq 'Net-Kit'
           if (!$app) { throw 'インストールした記録がありません' }
           $app | Format-List DisplayName, DisplayVersion, InstallLocation
-          "NETKIT_DIR=$($app.InstallLocation.Trim('"'))" >> $env:GITHUB_ENV
+          "NETKIT_DIR=$($app.InstallLocation)" >> $env:GITHUB_ENV
       - name: 画面から操作する
-        run: node tests/windows-app.mjs
+        run: ./tests/windows-app.ps1
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -87,11 +85,4 @@ jobs:
           Start-Process (Join-Path $env:NETKIT_DIR 'uninstall.exe') -ArgumentList /S -Wait
           Start-Sleep 5
           if (Test-Path (Join-Path $env:NETKIT_DIR 'net-kit.exe')) { throw '本体が残っています' }
-
-  native:
-    runs-on: windows-2022
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup update stable --no-self-update
-      - run: cargo +stable check --locked --manifest-path src-gpui/Cargo.toml
+          if (!(Test-Path "$env:LOCALAPPDATA\jp.netkit.desktop\net-kit.db")) { throw '台帳が消えています' }
