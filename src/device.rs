@@ -161,6 +161,33 @@ enum Change {
     Redo,
 }
 
+/// 貼り付けた文字を1件ずつに分ける。「28 E9 8E 01 20 3A」のような空白区切りは1件とみなす
+fn mac_terms(input: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for part in input.split(['\n', '\r', ',', '，', '、']) {
+        let words = part.split_whitespace().collect::<Vec<_>>();
+        let pair = |word: &&str| {
+            let word = normalized(word);
+            word.len() == 2 && word.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        let mut rest = words.as_slice();
+        while let Some((first, tail)) = rest.split_first() {
+            if rest.len() >= 6 && rest[..6].iter().all(pair) {
+                terms.push(rest[..6].join(" "));
+                rest = &rest[6..];
+            } else if rest.len() == 3 && rest.iter().all(pair) {
+                // メーカーを表す先頭の3組だけのとき
+                terms.push(rest.join(" "));
+                rest = &[];
+            } else {
+                terms.push((*first).to_owned());
+                rest = tail;
+            }
+        }
+    }
+    terms
+}
+
 impl NetKit {
     pub fn ledger(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let state = &mut self.devices;
@@ -308,7 +335,7 @@ impl NetKit {
                         div()
                             .flex_1()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("{}件", self.devices.indices.len())),
+                            .child(format!("{}件", ui::grouped(self.devices.indices.len()))),
                     )
                     .child(ui::steps(
                         !saving && !no_undo,
@@ -530,6 +557,8 @@ impl NetKit {
                     Err(error) => view.error(Page::Ledger, error, cx),
                     Ok(()) => {
                         let state = &mut view.devices;
+                        let added = matches!(change, Change::Edit)
+                            && next.devices.len() > state.ledger.devices.len();
                         // 詳細を閉じるのは、その機器を保存したか削除したときだけにする
                         let typing = match (&change, &state.editor) {
                             (Change::Edit, _) | (_, None) => None,
@@ -560,7 +589,16 @@ impl NetKit {
                         state.rebuild(cx);
                         let kept = typing.is_some_and(|typing| state.reopen(typing, window, cx));
                         ui::focus_table(window, cx);
+                        // 追加した機器は最後に入る。検索で絞っているときは、表に出ないことがある
+                        let row = (state.indices.iter())
+                            .position(|index| index + 1 == state.ledger.devices.len());
+                        if let Some(row) = row.filter(|_| added) {
+                            ui::reveal("devices", row, cx);
+                        }
                         let message = match change {
+                            Change::Edit if added && row.is_none() => {
+                                "台帳に追加しました。いまの検索に当てはまらないため、表には出ていません"
+                            }
                             Change::Edit if removed => "機器を削除しました。Ctrl+Z で元に戻せます",
                             Change::Edit => "台帳を保存しました",
                             Change::Import if kept => {
@@ -666,11 +704,7 @@ impl NetKit {
     pub fn lookup_macs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = self;
         let input = view.devices.mac.get("mac", cx);
-        let terms = input
-            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、'))
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let terms = mac_terms(&input);
         view.background(
             Page::Mac,
             window,
@@ -702,7 +736,7 @@ impl NetKit {
                                     "invalid" => "読み取れません（6桁か12桁の16進数）",
                                     "local" => "端末が自分で決めたアドレス（メーカー不明）",
                                     "multicast" => "一斉送信用のアドレス",
-                                    "unknown" => "一覧にない割り当て",
+                                    "unknown" => "メーカー不明（登録が見つかりません）",
                                     _ => "",
                                 };
                                 ui::cells([
@@ -974,8 +1008,25 @@ fn merge_csv(mut ledger: Ledger, rows: Vec<Vec<String>>) -> Result<(Ledger, Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{make_device, merge_csv};
+    use super::{mac_terms, make_device, merge_csv};
     use netkit_core::store::Ledger;
+
+    #[test]
+    fn mac_terms_join_spaced_pairs() {
+        assert_eq!(
+            mac_terms("28 E9 8E 01 20 3A\n28-E9-8E 00:01:FC:5A:20:11、28 E9 8E"),
+            [
+                "28 E9 8E 01 20 3A",
+                "28-E9-8E",
+                "00:01:FC:5A:20:11",
+                "28 E9 8E"
+            ]
+        );
+        assert_eq!(
+            netkit_core::oui::lookup("28 E9 8E 01 20 3A").mac.as_deref(),
+            Some("28-E9-8E-01-20-3A")
+        );
+    }
 
     #[test]
     fn imports_existing_equipment_without_clearing_blank_columns() {

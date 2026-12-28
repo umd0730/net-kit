@@ -561,7 +561,7 @@ impl NetKit {
                         .first()
                         .map_or("IPアドレスなし".into(), |a| a.ip.to_string())
                 } else {
-                    "切断".into()
+                    "切断中".into()
                 };
                 let label = format!("{}　{address}", nic.name);
                 (
@@ -588,9 +588,20 @@ impl NetKit {
             .content(move |_, _, _| {
                 let list = nics.iter().map(|(guid, label, selected)| {
                     let (guid, entity) = (guid.clone(), entity.clone());
-                    ui::control(format!("select-nic-{guid}"), label.clone())
+                    // 選ぶ一覧の見た目を、宛先や送り先の一覧とそろえる
+                    ui::control(format!("select-nic-{guid}"), "")
+                        .accessibility_label(label.clone())
                         .selected(*selected)
                         .when(*selected, |button| button.bg(accent).border_color(ring))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .gap_4()
+                                .w_full()
+                                .child(label.clone())
+                                .when(*selected, |row| row.child("選択中")),
+                        )
                         .on_click(move |_, window, cx| {
                             entity.update(cx, |view, cx| {
                                 view.nic = Some(guid.clone());

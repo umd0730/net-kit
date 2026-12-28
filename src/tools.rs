@@ -151,6 +151,15 @@ const PACKETS: &[ui::Col] = &[
     ui::col("概要", 2.4, 160.),
     ui::col("バイト", 0.2, 72.).right(),
 ];
+// 狭い幅で詳細を開いても、送信元と宛先を見比べられるようにする。番号は詳細の見出しに出る
+const PACKETS_NARROW: &[ui::Col] = &[
+    ui::col("時刻", 0.1, 104.),
+    ui::col("送信元", 0.4, 120.),
+    ui::col("宛先", 0.4, 120.),
+    ui::col("種類", 0.4, 88.),
+    ui::col("概要", 2.4, 160.),
+    ui::col("バイト", 0.2, 72.).right(),
+];
 const LOG: &[ui::Col] = &[
     ui::col("時刻", 0.2, 112.),
     ui::col("操作", 0.2, 64.),
@@ -181,21 +190,35 @@ fn show_text(bytes: &[u8]) -> String {
     text
 }
 
+/// 先頭が <STX> の形の制御文字なら、その長さ
+fn control_len(text: &str) -> Option<usize> {
+    let (name, _) = text.strip_prefix('<')?.split_once('>')?;
+    (name == "DEL" || CONTROLS.contains(&name)).then_some(name.len() + 2)
+}
+
 /// 詳細の欄に収まる長さで折り返す
 fn wrapped(text: &str) -> Vec<String> {
     // 半角の文字数で数える
     const WIDTH: usize = 32;
     let mut lines = vec![String::new()];
     let mut used = 0;
-    for c in text.chars() {
-        let width = if c.is_ascii() { 1 } else { 2 };
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        // <ETX> のような制御文字は、途中で分けない
+        let size = control_len(rest).unwrap_or(c.len_utf8());
+        let (piece, tail) = rest.split_at(size);
+        rest = tail;
+        let width = piece
+            .chars()
+            .map(|c| if c.is_ascii() { 1 } else { 2 })
+            .sum::<usize>();
         if used + width > WIDTH {
             lines.push(String::new());
             used = 0;
         }
         used += width;
         if let Some(line) = lines.last_mut() {
-            line.push(c);
+            line.push_str(piece);
         }
     }
     lines
@@ -490,12 +513,14 @@ impl NetKit {
                 )
             })
             .children(status.ended);
+        // 番号の列まで出すと、詳細を開いたときに宛先が入らない幅
+        let slim = ui::cramped(PACKETS, 4, window);
         let rows = self
             .tools
             .capture_rows
             .iter()
             .map(|row| {
-                ui::cells([
+                let mut cells = ui::cells([
                     row.no.to_string(),
                     clock(row.at / 1000),
                     row.src.clone(),
@@ -503,7 +528,11 @@ impl NetKit {
                     row.label.into(),
                     row.info.clone(),
                     row.len.to_string(),
-                ])
+                ]);
+                if slim {
+                    cells.remove(0);
+                }
+                cells
             })
             .collect();
         let ids = self
@@ -570,23 +599,27 @@ impl NetKit {
             });
         let detail = detail.map(|pane| ui::readable(pane, "packet-detail", None, cx));
         let last = (offset + BATCH).min(total);
-        let mut table = ui::table("packets", PACKETS, Rc::new(rows))
-            .keys(keys)
-            .click(click)
-            // 矢印で読み始めたときも、新しいパケットへの移動を止める
-            .moved(ui::row_callback(cx, |app, _, _, cx| {
-                app.tools.follow = false;
-                cx.notify();
-            }))
-            .selected(selected)
-            .pane(detail.is_some())
-            .empty(if have_session && status.packets > 0 {
-                "絞り込みに当てはまるパケットはありません"
-            } else if have_session {
-                "パケットを待っています"
-            } else {
-                "取得を開始すると、選んだNICを通るパケットが並びます"
-            });
+        let mut table = ui::table(
+            "packets",
+            if slim { PACKETS_NARROW } else { PACKETS },
+            Rc::new(rows),
+        )
+        .keys(keys)
+        .click(click)
+        // 矢印で読み始めたときも、新しいパケットへの移動を止める
+        .moved(ui::row_callback(cx, |app, _, _, cx| {
+            app.tools.follow = false;
+            cx.notify();
+        }))
+        .selected(selected)
+        .pane(detail.is_some())
+        .empty(if have_session && status.packets > 0 {
+            "絞り込みに当てはまるパケットはありません"
+        } else if have_session {
+            "パケットを待っています"
+        } else {
+            "取得を開始すると、選んだNICを通るパケットが並びます"
+        });
         if follow {
             table = table.follow(total, true);
         }
@@ -966,7 +999,8 @@ impl NetKit {
                     "host",
                     "相手のIPアドレス",
                     "",
-                    WIDTH_FIELD_MD,
+                    // 狭い幅でも、開始と終了のボタンまで1行に収める
+                    (WIDTH_FIELD_SM + WIDTH_FIELD_MD) / 2.,
                     !busy,
                     window,
                     cx,
@@ -1014,35 +1048,37 @@ impl NetKit {
         };
         let omitted = tools.comm_omitted;
         let dropped = tools.dropped();
-        let connection = ui::bar()
-            .child(ui::choice(
-                "comm-mode",
-                &[
-                    (Mode::Client, "TCP接続"),
-                    (Mode::Server, "TCP待受"),
-                    (Mode::Udp, "UDP"),
-                ],
-                mode,
-                !busy,
-                cx,
-                |app, mode, _, _| app.tools.mode = mode,
-            ))
-            .child(ui::on_enter(inputs, cx, |app, window, cx| {
-                app.start_comm(window, cx)
-            }))
-            .child(
-                ui::primary("comm-start", start)
-                    .disabled(busy)
-                    .on_click(cx.listener(|app, _, window, cx| app.start_comm(window, cx))),
-            )
-            .child(
-                ui::control("comm-stop", "終了")
-                    .disabled(!busy)
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.tools.end_comm(&app.backend.comm);
-                        cx.notify();
-                    })),
-            );
+        let connection =
+            ui::bar()
+                .child(ui::choice(
+                    "comm-mode",
+                    &[
+                        (Mode::Client, "TCP接続"),
+                        (Mode::Server, "TCP待受"),
+                        (Mode::Udp, "UDP"),
+                    ],
+                    mode,
+                    !busy,
+                    cx,
+                    |app, mode, _, _| app.tools.mode = mode,
+                ))
+                .child(ui::on_enter(inputs, cx, |app, window, cx| {
+                    app.start_comm(window, cx)
+                }))
+                .child(
+                    ui::bar()
+                        .child(
+                            ui::primary("comm-start", start).disabled(busy).on_click(
+                                cx.listener(|app, _, window, cx| app.start_comm(window, cx)),
+                            ),
+                        )
+                        .child(ui::control("comm-stop", "終了").disabled(!busy).on_click(
+                            cx.listener(|app, _, _, cx| {
+                                app.tools.end_comm(&app.backend.comm);
+                                cx.notify();
+                            }),
+                        )),
+                );
         let mut outgoing = ui::bar();
         let tools = &mut self.tools;
         if mode != Mode::Client {
@@ -1474,6 +1510,10 @@ mod tests {
         assert_eq!(
             wrapped(&"あ".repeat(17)),
             ["あ".repeat(16), "あ".to_owned()]
+        );
+        assert_eq!(
+            wrapped(&format!("{}<ETX>", "A".repeat(29))),
+            ["A".repeat(29), "<ETX>".to_owned()]
         );
     }
 

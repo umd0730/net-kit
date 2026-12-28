@@ -258,11 +258,11 @@ const OWNERS: &[ui::Col] = &[
     ui::col("応答回数", 0.4, 88.).right(),
 ];
 const WATCHES: &[ui::Col] = &[
-    ui::col("状態", 0.6, 88.),
-    NAME,
-    ui::col("応答（ms）", 0.6, 96.).right(),
-    ui::col("続いている時間", 0.8, 120.).right(),
-    ui::col("理由", 1.4, 120.),
+    ui::col("状態", 0.2, 88.),
+    ui::col("機器名", 3., 176.),
+    ui::col("応答（ms）", 0.2, 88.).right(),
+    ui::col("続いている時間", 0.4, 120.).right(),
+    ui::col("理由", 1., 104.),
     ADDRESS,
     ui::col("方法", 0.6, 88.),
 ];
@@ -548,7 +548,11 @@ impl NetKit {
             .map_or(0, |list| list.len());
         let progress = match page {
             Page::Ping | Page::Ports
-                if entered > 0 && (state.targets == 0 || self.network.picking_targets) =>
+                if entered > 0
+                    && (state.targets == 0
+                        || self.network.picking_targets
+                        // 送った後に宛先を選び直したら、次に送る数を見せる
+                        || state.stop.is_none() && entered as u64 != u64::from(state.targets)) =>
             {
                 format!("宛先 {}件を選択中", ui::grouped(entered))
             }
@@ -746,8 +750,13 @@ impl NetKit {
         let mut pane = ui::pane("scan-detail", ip.to_string(), close, cx);
         if !name.is_empty() {
             pane = pane.child(ui::fact("機器名", name, cx));
-        } else if !known {
-            pane = pane.child(ui::fact("機器名", ui::toned("台帳にない", Tone::Muted), cx));
+        } else {
+            let label = if known {
+                "台帳と違う機器"
+            } else {
+                "台帳にない"
+            };
+            pane = pane.child(ui::fact("機器名", ui::toned(label, Tone::Muted), cx));
         }
         if let Some(replies) = state.pings.get(&ip).filter(|_| page == Page::Ping) {
             pane = pane.children(replies.iter().enumerate().map(|(index, reply)| {
@@ -1490,6 +1499,7 @@ impl NetKit {
                 // 戻す操作では、書きかけの内容を残す
                 let kept = step.is_some() && app.keep_watch_draft(cx);
                 let net = &mut app.network;
+                let editing = net.selected_watch.unwrap_or_default();
                 net.states = states;
                 if kept {
                     net.close_watch();
@@ -1502,9 +1512,20 @@ impl NetKit {
                 {
                     net.watch_drafts.insert(0, draft);
                 }
+                // 書きかけが新しい監視のものか、一覧にある監視のものか
+                let new = editing == 0 || next.is_none() && editing == id;
                 let message = match (&next, step) {
-                    (None, Some(_)) if kept => {
+                    (None, Some(_)) if kept && new => {
                         "監視を取り消しました。書きかけの内容は「監視を追加」に残しています"
+                    }
+                    (None, Some(_)) if kept => {
+                        "監視を取り消しました。書きかけの内容は、その行を開くと続きから入力できます"
+                    }
+                    (_, Some(true)) if kept && new => {
+                        "元に戻しました。書きかけの内容は「監視を追加」に残しています"
+                    }
+                    (_, Some(false)) if kept && new => {
+                        "やり直しました。書きかけの内容は「監視を追加」に残しています"
                     }
                     (_, Some(true)) if kept => {
                         "元に戻しました。書きかけの内容は、その行を開くと続きから入力できます"
@@ -1597,7 +1618,7 @@ impl NetKit {
                     if n.up {
                         "接続中".into()
                     } else {
-                        ui::toned("切断", Tone::Muted)
+                        ui::toned("切断中", Tone::Muted)
                     },
                     address,
                     assignment(n).into(),
@@ -2003,9 +2024,13 @@ impl NetKit {
     /// 最初は、選んだ NIC の現在の設定を入れておく
     pub fn start_ip_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 確かめている間に別のNICへ替えたら、適用しない
-        self.network
-            .ip_asking
-            .take_if(|asking| Some(&asking.guid) != self.nic.as_ref());
+        let asking = &mut self.network.ip_asking;
+        if asking
+            .take_if(|asking| Some(&asking.guid) != self.nic.as_ref())
+            .is_some()
+        {
+            ui::focus_table(window, cx);
+        }
         let config = self
             .nics
             .iter()
@@ -2026,7 +2051,10 @@ impl NetKit {
     fn put_ip_form(&mut self, form: IpForm, window: &mut Window, cx: &mut Context<Self>) {
         let net = &mut self.network;
         // 確かめている内容と欄の値を食い違わせない
-        net.ip_asking = None;
+        if net.ip_asking.take().is_some() {
+            // 消える「キャンセル」にフォーカスを残すと、続けて押したキーが届かない
+            ui::focus_table(window, cx);
+        }
         net.ip_fixed = form.fixed;
         net.active_profile = form.active;
         net.ip.put(IP_KEYS, form.values, window, cx);

@@ -319,9 +319,10 @@ pub fn picker<T: 'static>(
         .open(open)
         .anchor(anchor)
         .on_open_change(cx.listener({
-            let cursor = cursor.clone();
+            let (cursor, scroll) = (cursor.clone(), scroll.clone());
             move |view, open, _, cx| {
                 cursor.set(0);
+                scroll.scroll_to_item(0, ScrollStrategy::Top);
                 toggle(view, *open);
                 cx.notify();
             }
@@ -423,10 +424,10 @@ pub fn readable(
         Some(list) => list.0.borrow().base_handle.clone(),
         None => own.clone(),
     };
-    let ring = cx.theme().ring;
+    let (ring, tint) = (cx.theme().ring, cx.theme().list_hover);
     area.track_focus(&focus)
         .when(scroll.is_none(), |area| area.track_scroll(&own))
-        .focus_visible(move |style| style.border_color(ring))
+        .focus_visible(move |style| style.border_color(ring).bg(tint))
         .on_key_down(move |event, window, cx| {
             let page = handle.bounds().size.height - px(HEIGHT_ROW);
             let (now, end) = (handle.offset(), handle.max_offset().y);
@@ -664,6 +665,21 @@ pub fn at_end(id: &'static str, cx: &mut App) -> bool {
 pub fn scroll_to_end(id: &'static str, cx: &mut App) {
     if let Some(table) = cx.default_global::<Tables>().states.get(id) {
         table.to_end();
+    }
+}
+
+/// 詳細を開くと、前から count 列が表に入らなくなる幅か
+pub fn cramped(cols: &[Col], count: usize, window: &Window) -> bool {
+    let room = f32::from(window.viewport_size().width) - WIDTH_NAV - 2. * SPACING_6 - WIDTH_PANE;
+    cols.iter().take(count).map(|col| col.min).sum::<f32>() > room
+}
+
+/// その行を選んでいる行にして、見える所まで送る
+pub fn reveal(id: &'static str, row: usize, cx: &mut App) {
+    if let Some(table) = cx.default_global::<Tables>().states.get(id) {
+        table.cursor.set(row);
+        table.at.set(None);
+        table.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
     }
 }
 
