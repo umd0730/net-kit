@@ -1,5 +1,5 @@
 ; Net-Kit のインストーラー。makensis で作る
-;   makensis -DVERSION=0.3.0 installer\net-kit.nsi
+;   makensis -DVERSION=0.4.0 installer\net-kit.nsi
 ; 0.1.0 までのインストーラーと同じ場所、同じ登録名を使うので、古い版の上から入れると置き換わる。
 ; 台帳などのデータ（%LOCALAPPDATA%\jp.netkit.desktop）には触れない
 Unicode true
