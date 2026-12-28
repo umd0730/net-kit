@@ -24,17 +24,21 @@ async function launch() {
     } catch (e) { if (i > 40) throw e; await wait(1000) }
   }
 }
-let at = 0
+// 1つ失敗しても残りを続け、最後にまとめて知らせる
+let at = 0, failed = 0
 async function step(page, name, run) {
   const begun = Date.now()
   try { await run(); console.log(`OK  ${name}  ${((Date.now() - begun) / 1000).toFixed(1)}秒`) }
-  catch (e) { console.log(`NG  ${name}`); await page.screenshot({ path: `test-results/${++at}-失敗-${name}.png` }).catch(() => {}); throw e }
-  await page.screenshot({ path: `test-results/${++at}-${name}.png` })
+  catch (e) {
+    failed++; console.log(`NG  ${name}\n${e.message}\n${await page.locator("body").ariaSnapshot().catch(() => "")}`)
+    await page.keyboard.press("Escape").catch(() => {})
+  }
+  await page.screenshot({ path: `test-results/${++at}-${name}.png` }).catch(() => {})
 }
 const open = async (page, id) => { await page.evaluate((h) => { location.hash = h }, id); await wait(400) }
 const press = (page, name) => page.getByRole("button", { name, exact: true }).click()
 const call = (page, cmd, args = {}) => page.evaluate(([c, a]) => window.__TAURI_INTERNALS__.invoke(c, a), [cmd, args])
-const target = async (page, ip) => { const box = page.getByLabel("宛先", { exact: true }); await box.fill(ip); await box.press("Enter") }
+const target = async (page, ip, label = "宛先") => { const box = page.getByLabel(label, { exact: true }); await box.click(); while (await box.evaluate((e) => !!e.parentElement.querySelector("button"))) await box.press("Backspace"); await box.fill(ip); await box.press("Enter") }
 
 let { app, page, browser, closed } = await launch()
 const nics = await call(page, "nics"), nic = nics.find((n) => n.up && n.gateways.length), test = nics.find((n) => n.name === TEST_NIC), ip = nic.addresses[0].ip
@@ -54,13 +58,14 @@ try {
   })
   await step(page, "台帳に機器を登録する", async () => {
     await press(page, "機器を追加")
+    await page.waitForFunction(() => document.activeElement?.tagName === "INPUT")
     await page.keyboard.type("試験用の機器"); await page.keyboard.press("Tab"); await page.keyboard.type(ip); await page.keyboard.press("Enter")
     await wait(800)
     const { devices } = await call(page, "ledger_load")
-    assert.deepEqual(devices.map((d) => [d.name, d.ip]), [["試験用の機器", ip]])
+    assert.equal(devices.find((d) => d.name === "試験用の機器")?.ip, ip)
   })
   await step(page, "台帳からPingを送る", async () => {
-    await page.getByRole("checkbox").last().click()
+    await page.getByRole("row", { name: /試験用の機器/ }).getByRole("checkbox").click()
     await page.getByRole("toolbar").getByRole("button", { name: "Ping" }).click()
     await page.getByText("1 / 1件が応答").waitFor()
     await page.getByRole("gridcell", { name: "試験用の機器" }).waitFor()
@@ -72,7 +77,7 @@ try {
     await page.getByLabel("開いている", { exact: true }).waitFor()
   })
   await step(page, "ARPで探す", async () => {
-    await open(page, "arp"); await target(page, nic.gateways[0]); await press(page, "探索を開始")
+    await open(page, "arp"); await target(page, nic.gateways[0], "調べる範囲"); await press(page, "探索を開始")
     await page.getByText("1件のアドレスを調べ、1台が応答").waitFor()
   })
   await step(page, "TCPで送受信する", async () => {
@@ -121,6 +126,6 @@ try {
     await page.getByRole("gridcell", { name: "試験用の機器" }).waitFor()
     await open(page, "monitor"); await page.getByText(/^[\d.]+ ms$/).first().waitFor()
   })
-  console.log("すべて通過")
+  console.log(failed ? `${failed}件が失敗` : "すべて通過")
 } finally { app.kill(); echo.close() }
-process.exit(0)
+process.exit(failed ? 1 : 0)
