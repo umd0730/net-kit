@@ -217,6 +217,13 @@ impl Monitor {
         }
         Ok(self.states())
     }
+    /// 監視をすぐに始める、または止める。もうその状態のものには触れない
+    pub fn enable(&self, ids: &[i64], enabled: bool) -> Result<Vec<State>> {
+        let list: Vec<Watch> = lock(&self.0.list).values().map(|r| &r.state.watch).filter(|w| ids.contains(&w.id) && w.enabled != enabled).cloned().collect();
+        self.0.store.enable_watches(&list.iter().map(|w| w.id).collect::<Vec<_>>(), enabled)?;
+        for w in list { self.put(Watch { enabled, ..w }) }
+        Ok(self.states())
+    }
     pub fn remove(&self, ids: &[i64]) -> Result<Vec<State>> {
         for id in ids {
             self.halt(*id);
@@ -267,6 +274,25 @@ mod tests {
         assert_eq!((list.len(), list[0].up_at), (1, Some(8_000)));
         let messages = messages.lock().unwrap();
         assert!(messages.contains(&true) && messages.last() == Some(&false));
+    }
+
+    /// 選んだ監視だけを止め、また始める。止めた監視は、次の起動でも止まったままにする
+    #[tokio::test]
+    async fn stops_and_starts_only_the_chosen_watches() {
+        let store = Arc::new(Store::memory().unwrap());
+        let m = Monitor::start(store.clone(), Arc::new(|_| {})).unwrap();
+        let w = Watch { id: 0, name: "検査機".into(), host: std::net::Ipv4Addr::LOCALHOST, method: "tcp".into(), port: 9, nic: "".into(), interval_ms: 500, timeout_ms: 100, fails: 1, enabled: true };
+        let ids: Vec<i64> = m.save(vec![w.clone(), w.clone(), Watch { enabled: false, ..w }]).unwrap().iter().map(|s| s.watch.id).collect();
+        let enabled = || store.watches().unwrap().iter().map(|w| w.enabled).collect::<Vec<_>>();
+        assert_eq!(m.running(), 2);
+        for _ in 0..100 { if m.states()[0].state == "down" { break } tokio::time::sleep(Duration::from_millis(50)).await }
+        let states = m.enable(&ids[..1], false).unwrap();
+        assert_eq!((states[0].state, m.running(), enabled()), ("stopped", 1, vec![false, true, false]));
+        assert!(store.outages(0, now_ms() + 1).unwrap().iter().any(|o| o.watch == ids[0] && o.stopped_at.is_some()));
+        assert_eq!(m.enable(&ids, true).unwrap()[0].state, "waiting");
+        assert_eq!((m.running(), enabled()), (3, vec![true; 3]));
+        m.enable(&ids, false).unwrap();
+        assert_eq!((m.running(), enabled()), (0, vec![false; 3]));
     }
 
     /// 本物の TCP の待ち受けを閉じて開き、断と復旧が記録されるまでを確かめる

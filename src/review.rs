@@ -184,6 +184,19 @@ const STATES: &[(Page, &str, Prepare)] = &[
         app.edit_watch(Some(watch), window, cx);
         app.network.buckets = buckets();
     }),
+    (Page::Monitor, "狭い幅のNIC切断", |app, _, _| {
+        let state = &mut app.network.states[1];
+        (state.state, state.reason) = ("down", Some("PCのNIC切断".into()));
+    }),
+    (Page::Monitor, "すべて停止した後", |app, _, _| {
+        for state in &mut app.network.states {
+            state.watch.enabled = false;
+            (state.state, state.reason) = ("stopped", None);
+        }
+    }),
+    (Page::Monitor, "監視を追加", |app, window, cx| {
+        app.edit_watch(None, window, cx)
+    }),
     (Page::Monitor, "通信断の記録", |app, _, _| {
         app.network.history = true
     }),
