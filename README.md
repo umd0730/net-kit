@@ -24,7 +24,7 @@
 
 ## 使い始める
 
-1. [リリース](https://github.com/umd0730/net-kit/releases)から `Net-Kit_0.2.0_x64-setup.exe` を取得し、実行する（管理者の承認が要る）。ほかに入れるものはなく、閉域のPCでもそのまま使える。0.1.0 が入っているPCでは、上から入れると置き換わり、台帳などのデータは引き継がれる
+1. [リリース](https://github.com/umd0730/net-kit/releases)から `Net-Kit_0.3.0_x64-setup.exe` を取得し、実行する（管理者の承認が要る）。ほかに入れるものはなく、閉域のPCでもそのまま使える。以前の版が入っているPCでは、上から入れると置き換わり、台帳などのデータは引き継がれる
 2. 左上で、調査に使うNICを選ぶ。IP設定からも同じNICを選べる。常時監視では監視の登録ごとにNICを指定する
 3. 「管理台帳」に機器を登録するか、使いたい調査を開く
 
@@ -75,8 +75,8 @@ npm run verify                          # 検査と、画面の審査の記録�
 `Cargo.toml` の版を上げて main に入れ、同じ番号のタグを push する。Windows の試験を通ると、インストーラー付きのリリースができる。説明文には、タグのメッセージが入る。
 
 ```bash
-git tag -a v0.2.0 -F 変更点.md --cleanup=verbatim
-git push origin v0.2.0
+git tag -a v0.3.0 -F 変更点.md --cleanup=verbatim
+git push origin v0.3.0
 ```
 
 設計は [docs/DESIGN.md](docs/DESIGN.md)、画面の作り方は [design/DESIGN.md](design/DESIGN.md) にある。

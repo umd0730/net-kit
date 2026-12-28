@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "net-kit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "embed-resource",
  "gpui",
@@ -3688,7 +3688,7 @@ dependencies = [
 
 [[package]]
 name = "netkit-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "csv",
  "encoding_rs",
