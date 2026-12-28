@@ -4,6 +4,7 @@
 mod app;
 mod backend;
 mod benchmark;
+mod comm_events;
 mod device;
 mod network;
 mod tools;

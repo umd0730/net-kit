@@ -214,11 +214,12 @@ impl NetKit {
                         .update_in(cx, |view, _, cx| {
                             view.tools.receive(event);
                             for _ in 0..127 {
-                                let Ok(event) = comm_events.try_recv() else {
+                                let Some(event) = comm_events.try_recv() else {
                                     break;
                                 };
                                 view.tools.receive(event);
                             }
+                            view.tools.comm_omitted = comm_events.omitted();
                             if view.page == Page::Comm {
                                 cx.notify();
                             }

@@ -87,3 +87,11 @@ jobs:
           Start-Process (Join-Path $env:NETKIT_DIR 'uninstall.exe') -ArgumentList /S -Wait
           Start-Sleep 5
           if (Test-Path (Join-Path $env:NETKIT_DIR 'net-kit.exe')) { throw '本体が残っています' }
+
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable check --locked --manifest-path src-gpui/Cargo.toml

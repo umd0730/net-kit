@@ -14,7 +14,7 @@ Windows では Rust の MSVC ツールチェーンと Visual Studio Build Tools 
 
 Linux では開発用に X11、Vulkan または OpenGL、Fontconfig、XKB の開発ライブラリが必要。台帳、MAC検索、画面表示などを確認できる。Windows 専用の NIC 調査と設定は Windows 上で使う。
 
-Windows の標準の保存先は `%LOCALAPPDATA%\jp.netkit.desktop\net-kit.db`。既存の台帳を使う場合は両アプリを終了してから切り替える。別の保存先で試すには、GPUI 版の引数に `--data-dir` を指定する。
+Windows の標準の保存先は `%LOCALAPPDATA%\jp.netkit.desktop.native\net-kit.db`。既存の台帳を引き継ぐには、両アプリを閉じてから旧版の `net-kit.db` を新しい保存先へコピーする。コピー先に台帳がある場合は、上書き前に控えを残す。別の保存先を使うには `--data-dir` を指定する。排他制御に対応した版どうしは、同じ保存先で同時に起動できない。
 
 ```sh
 cargo run --release --locked --manifest-path src-gpui/Cargo.toml -- --data-dir ./net-kit-test-data

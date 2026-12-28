@@ -43,6 +43,7 @@ pub struct Tools {
     comm_local: String,
     peers: BTreeSet<String>,
     comm_log: VecDeque<ui::Cells>,
+    pub comm_omitted: usize,
     mode: Mode,
     hex: bool,
 }
@@ -123,12 +124,12 @@ impl Tools {
             "切断" => {
                 self.peers.remove(&peer);
             }
-            "受信" if self.mode == Mode::Udp => {
+            "受信" if self.mode == Mode::Udp && self.comm_alive => {
                 if self.peers.len() < 256 {
                     self.peers.insert(peer.clone());
                 }
             }
-            "終了" | "失敗" => {
+            "終了" => {
                 self.comm_alive = false;
                 self.comm_opening = false;
                 self.peers.clear();
@@ -719,6 +720,19 @@ impl NetKit {
             })
             .collect::<Vec<_>>();
         let rows = Rc::new(tools.comm_log.iter().cloned().collect::<Vec<_>>());
+        let mut state = if connected {
+            format!("接続中  {local}")
+        } else if busy {
+            "接続中…".into()
+        } else {
+            "待機中".into()
+        };
+        if tools.comm_omitted > 0 {
+            state.push_str(&format!(
+                "  ·  混雑で記録できなかったデータ {} 件",
+                tools.comm_omitted
+            ));
+        }
         div()
             .flex_1()
             .min_h_0()
@@ -726,13 +740,7 @@ impl NetKit {
             .flex_col()
             .gap_3()
             .child(connection)
-            .child(if connected {
-                format!("接続中  {local}")
-            } else if busy {
-                "接続中…".into()
-            } else {
-                "待機中".into()
-            })
+            .child(state)
             .child(send)
             .when(!peers.is_empty(), |view| {
                 view.child(ui::bar().children(peers))
@@ -859,5 +867,66 @@ impl NetKit {
                 }
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tools;
+    use crate::comm_events::CommEvents;
+    use netkit_core::comm::Event;
+
+    #[test]
+    fn closing_after_a_burst_allows_a_new_session() {
+        let mut tools = Tools {
+            session_id: 1,
+            comm_opening: true,
+            ..Tools::default()
+        };
+        let (send, mut events) = CommEvents::channel(1);
+        send(Event::Opened {
+            id: 1,
+            at: 0,
+            local: "127.0.0.1:5000".into(),
+        });
+        for _ in 0..2 {
+            send(Event::Data {
+                id: 1,
+                at: 0,
+                peer: "peer".into(),
+                sent: false,
+                hex: "ff".into(),
+            });
+        }
+        send(Event::Failed {
+            id: 1,
+            at: 0,
+            message: "相手のUDPポートが開いていません".into(),
+        });
+        send(Event::Closed {
+            id: 1,
+            at: 0,
+            message: None,
+        });
+
+        while let Some(event) = events.try_recv() {
+            let closed = matches!(event, Event::Closed { .. });
+            tools.receive(event);
+            assert_eq!(tools.comm_alive, !closed);
+            assert!(!tools.comm_opening);
+        }
+        assert_eq!(events.omitted(), 1);
+        assert!(!tools.comm_alive);
+        assert!(!tools.comm_opening);
+
+        tools.session_id = 2;
+        tools.comm_opening = true;
+        tools.receive(Event::Opened {
+            id: 2,
+            at: 0,
+            local: "127.0.0.1:5001".into(),
+        });
+        assert!(tools.comm_alive);
+        assert!(!tools.comm_opening);
     }
 }

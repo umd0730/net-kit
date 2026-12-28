@@ -1,14 +1,15 @@
 //! SQLite と Windows の処理は Tauri 版と同じコアを呼ぶ。
+use crate::comm_events::CommEvents;
 use netkit_core::{
     Error, Result, capture,
-    comm::{self, Comm},
+    comm::Comm,
     monitor::Monitor,
     os::{self, Nic},
     pcap, scan,
     store::{Ledger, LedgerChange, Store},
 };
 use std::{net::Ipv4Addr, path::PathBuf, sync::Arc};
-use tokio::{runtime::Runtime, sync::mpsc};
+use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
 pub struct Backend {
@@ -23,7 +24,7 @@ pub struct Initial {
     pub ledger: Ledger,
     pub nics: Vec<Nic>,
     pub nic_error: Option<String>,
-    pub comm_events: mpsc::Receiver<comm::Event>,
+    pub comm_events: CommEvents,
     pub benchmark: bool,
     pub monitor_error: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -53,10 +54,8 @@ impl Backend {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let (sender, comm_events) = mpsc::channel(1024);
-        let comm = Comm::new(Arc::new(move |event| {
-            let _ = sender.try_send(event);
-        }));
+        let (send, comm_events) = CommEvents::channel(1024);
+        let comm = Comm::new(Arc::new(send));
         let monitor_error = Arc::new(std::sync::Mutex::new(None));
         let storage_error = monitor_error.clone();
         let monitor = {
@@ -99,16 +98,18 @@ impl Backend {
 }
 
 pub fn data_dir() -> PathBuf {
+    // 排他制御を持たない既存版と、標準の保存先が重ならないようにする。
+    const DIRECTORY: &str = "jp.netkit.desktop.native";
     if cfg!(windows) {
         if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(base).join("jp.netkit.desktop");
+            return PathBuf::from(base).join(DIRECTORY);
         }
     } else if let Some(base) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(base).join("jp.netkit.desktop");
+        return PathBuf::from(base).join(DIRECTORY);
     } else if let Some(base) = std::env::var_os("HOME") {
-        return PathBuf::from(base).join(".local/share/jp.netkit.desktop");
+        return PathBuf::from(base).join(".local/share").join(DIRECTORY);
     }
-    PathBuf::from("net-kit-data")
+    PathBuf::from("net-kit-native-data")
 }
 
 pub enum Scan {
