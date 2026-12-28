@@ -346,7 +346,7 @@ pub const PANE_BODY: f32 = WIDTH_PANE - 2. * SPACING_4 - 1.;
 pub fn pane(
     id: &'static str,
     title: impl Into<SharedString>,
-    close: Option<Button>,
+    close: Option<impl IntoElement>,
     cx: &App,
 ) -> Stateful<Div> {
     div()

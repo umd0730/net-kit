@@ -8,7 +8,8 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, IconName, input::InputEvent, switch::Switch, tooltip::Tooltip,
+    ActiveTheme, Disableable, IconName, button::Button, input::InputEvent, switch::Switch,
+    tooltip::Tooltip,
 };
 use netkit_core::{
     Error, Result, addr,
@@ -170,6 +171,14 @@ impl IpForm {
     }
 }
 
+/// 監視の画面で戻せるもの
+#[derive(Clone)]
+enum WatchItem {
+    Edit(Watch),
+    /// まとめて始めた、または止めた監視
+    Switch(Vec<i64>, bool),
+}
+
 /// IP設定の画面で戻せるもの。欄の値を写す操作と、登録の変更を同じ順に戻す
 #[derive(Clone)]
 enum IpItem {
@@ -206,7 +215,9 @@ pub struct Network {
     editing_watch: bool,
     watch_enabled: bool,
     watch_tcp: bool,
-    watch_steps: History<Watch>,
+    watch_steps: History<WatchItem>,
+    /// 通信断の間に止めた監視。押した行が動かないよう、応答が戻るか画面を開き直すまで元の場所に残す
+    pub held: HashSet<i64>,
     saving_watch: bool,
     /// 保存せずに別の行へ移ったときの、書きかけの値
     watch_drafts: HashMap<i64, WatchForm>,
@@ -274,6 +285,17 @@ impl Network {
         self.close_watch();
     }
 
+    /// 止まっている機器を先に並べた、今の状態
+    fn sorted_states(&self) -> Vec<State> {
+        let mut states = self.states.clone();
+        states.sort_by_key(|state| {
+            let id = state.watch.id;
+            let held = state.state != "up" && self.held.contains(&id);
+            (state.state != "down" && !held, id)
+        });
+        states
+    }
+
     pub fn close_watch(&mut self) {
         self.editing_watch = false;
         self.selected_watch = None;
@@ -314,10 +336,13 @@ const WATCHES: &[ui::Col] = &[
     ui::col("機器名", 3., 176.),
     ui::col("応答（ms）", 0.2, 96.).right(),
     ui::col("続いている時間", 0.4, 116.).right(),
-    ui::col("理由", 1., 96.),
+    // 「PCのNIC切断」が狭い幅でも切れない幅
+    ui::col("理由", 1., 120.),
     ADDRESS,
     ui::col("方法", 0.6, 88.),
 ];
+/// 監視の行末の「開始」「停止」
+const SWITCH_WIDTH: f32 = 88.;
 const OUTAGES: &[ui::Col] = &[
     ui::col("通信断", 0.6, 148.),
     ui::col("機器名", 2., 180.),
@@ -1168,9 +1193,7 @@ impl NetKit {
     }
 
     pub fn monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut states = self.network.states.clone();
-        // 止まっている機器を先に見せる
-        states.sort_by_key(|state| (state.state != "down", state.watch.id));
+        let states = self.network.sorted_states();
         let count = |kind: &str| states.iter().filter(|s| s.state == kind).count();
         let (down, up, stopped) = (count("down"), count("up"), count("stopped"));
         // 始めたばかりで、まだ結果のない監視
@@ -1187,9 +1210,34 @@ impl NetKit {
                 ),
                 ("応答あり", format!("{up}件").into()),
                 ("応答待ち", format!("{waiting}件").into()),
-                ("停止", format!("{stopped}件").into()),
+                ("停止中", format!("{stopped}件").into()),
             ],
             cx,
+        )
+        .pr_0()
+        .child(div().flex_1())
+        .child(
+            div().flex().flex_none().gap_2().children(
+                [
+                    ("watch-start-all", "すべて開始", true, stopped),
+                    (
+                        "watch-stop-all",
+                        "すべて停止",
+                        false,
+                        states.len() - stopped,
+                    ),
+                ]
+                .map(|(id, label, on, count)| {
+                    ui::control(id, label)
+                        .disabled(count == 0 || self.network.saving_watch)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            let list = app.network.states.iter().map(|s| &s.watch);
+                            let ids = list.filter(|w| w.enabled != on).map(|w| w.id).collect();
+                            app.switch_watches(ids, on, None, window, cx);
+                            ui::focus_table(window, cx);
+                        }))
+                }),
+            ),
         );
         let left = ui::choice(
             "watch-view",
@@ -1262,13 +1310,31 @@ impl NetKit {
             let row = states.iter().position(|s| Some(s.watch.id) == selected);
             let rows = states.iter().map(watch_cells).collect();
             let keys = states.iter().map(|s| s.watch.id as u64).collect();
+            let watches = Rc::new(states.into_iter().map(|s| s.watch).collect::<Vec<_>>());
+            let targets = watches.clone();
             let click = ui::row_callback(cx, move |app, index, window, cx| {
-                app.edit_watch(Some(states[index].watch.clone()), window, cx);
+                app.edit_watch(Some(targets[index].clone()), window, cx);
                 app.load_watch_history(window, cx);
+            });
+            let targets = watches.clone();
+            let switch = ui::row_callback(cx, move |app, index, window, cx| {
+                let watch = &targets[index];
+                app.switch_watches(vec![watch.id], !watch.enabled, None, window, cx);
             });
             ui::table("watches", WATCHES, Rc::new(rows))
                 .keys(keys)
                 .click(click)
+                .action(SWITCH_WIDTH, move |index| {
+                    let (watch, switch) = (&watches[index], switch.clone());
+                    let label = if watch.enabled { "停止" } else { "開始" };
+                    ui::control("watch-switch-row", label)
+                        .accessibility_label(format!("{}の監視を{label}", watch.name))
+                        .w_full()
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            switch(index, window, cx);
+                        })
+                })
                 .selected(row)
                 .pane(open)
                 .empty("監視する機器を追加すると、通信が切れた時刻と復旧した時刻を記録します")
@@ -1292,6 +1358,11 @@ impl NetKit {
         let net = &mut self.network;
         let existing = net.selected_watch.is_some();
         let (enabled, tcp, saving) = (net.watch_enabled, net.watch_tcp, net.saving_watch);
+        let running = net
+            .states
+            .iter()
+            .find(|state| Some(state.watch.id) == net.selected_watch)
+            .is_some_and(|state| state.watch.enabled);
         let state = net
             .states
             .iter()
@@ -1333,10 +1404,30 @@ impl NetKit {
             } else {
                 "監視を追加"
             },
-            ui::close("watch-cancel", cx, |app, _, cx| {
-                app.network.discard_watch();
-                app.clear_status(Page::Monitor, cx);
-            }),
+            Some(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap_2()
+                    .when(existing, |buttons| {
+                        let label = if running {
+                            "監視を停止"
+                        } else {
+                            "監視を開始"
+                        };
+                        buttons.child(ui::control("watch-switch", label).on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                if let Some(id) = app.network.selected_watch {
+                                    app.switch_watches(vec![id], !running, None, window, cx);
+                                }
+                            },
+                        )))
+                    })
+                    .children(ui::close("watch-cancel", cx, |app, _, cx| {
+                        app.network.discard_watch();
+                        app.clear_status(Page::Monitor, cx);
+                    })),
+            ),
             cx,
         )
         .when_some(state, |pane, cells| {
@@ -1352,15 +1443,18 @@ impl NetKit {
         .child(ui::on_enter(inputs, cx, |app, window, cx| {
             app.save_watch(window, cx)
         }))
-        .child(
-            Switch::new("watch-enabled")
-                .label("監視する")
-                .checked(enabled)
-                .on_click(cx.listener(|app, on, _, cx| {
-                    app.network.watch_enabled = *on;
-                    cx.notify();
-                })),
-        )
+        // 登録した監視は、見出しの横のボタンですぐに始めて止める
+        .when(!existing, |pane| {
+            pane.child(
+                Switch::new("watch-enabled")
+                    .label("監視する")
+                    .checked(enabled)
+                    .on_click(cx.listener(|app, on, _, cx| {
+                        app.network.watch_enabled = *on;
+                        cx.notify();
+                    })),
+            )
+        })
         .child(
             ui::bar()
                 .child(
@@ -1545,7 +1639,10 @@ impl NetKit {
         WatchForm {
             values: net.watch.values(WATCH_KEYS, cx),
             tcp: net.watch_tcp,
-            enabled: net.watch_enabled,
+            // 登録した監視の開始と停止は、書きかけに含めない
+            enabled: self
+                .watch_of(net.selected_watch.unwrap_or_default())
+                .map_or(net.watch_enabled, |watch| watch.enabled),
         }
     }
 
@@ -1597,7 +1694,9 @@ impl NetKit {
                 interval_ms: input.number("interval", "間隔", 500..=3_600_000, " ms", cx)?,
                 timeout_ms: input.number("timeout", "待ち時間", 100..=60_000, " ms", cx)?,
                 fails: input.number("fails", "通信断とする回数", 1..=100, "回", cx)?,
-                enabled: self.network.watch_enabled,
+                enabled: before
+                    .as_ref()
+                    .map_or(self.network.watch_enabled, |watch| watch.enabled),
             })
         })();
         match watch {
@@ -1617,10 +1716,83 @@ impl NetKit {
 
     /// 監視の編集を1つ戻す、またはやり直す
     pub fn step_watch(&mut self, back: bool, window: &Window, cx: &mut Context<Self>) {
-        if let Some((from, to)) = self.network.watch_steps.peek(back) {
-            let id = from.or(to.clone()).map_or(0, |watch| watch.id);
-            self.put_watch(id, to, Some(back), window, cx);
+        let Some((from, to)) = self.network.watch_steps.peek(back) else {
+            return;
+        };
+        if let Some(WatchItem::Switch(ids, on)) = to {
+            return self.switch_watches(ids, on, Some(back), window, cx);
         }
+        let watch = |item| match item {
+            Some(WatchItem::Edit(watch)) => Some(watch),
+            _ => None,
+        };
+        let (from, to) = (watch(from), watch(to));
+        let id = from.or(to.clone()).map_or(0, |watch| watch.id);
+        self.put_watch(id, to, Some(back), window, cx);
+    }
+
+    /// 監視をすぐに始める、または止める。開いている詳細と書きかけには触れない
+    fn switch_watches(
+        &mut self,
+        ids: Vec<i64>,
+        on: bool,
+        step: Option<bool>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sample || ids.is_empty() || self.network.saving_watch {
+            return;
+        }
+        self.network.saving_watch = true;
+        let monitor = self.backend.monitor.clone();
+        let wanted = ids.clone();
+        self.background_async(
+            Page::Monitor,
+            window,
+            cx,
+            async move { monitor.enable(&wanted, on) },
+            move |app, result, window, cx| {
+                let net = &mut app.network;
+                net.saving_watch = false;
+                let states = match result {
+                    Ok(states) => states,
+                    Err(error) => return app.error(Page::Monitor, error, cx),
+                };
+                for state in &net.states {
+                    match state.state {
+                        "down" => net.held.insert(state.watch.id),
+                        "up" => net.held.remove(&state.watch.id),
+                        _ => continue,
+                    };
+                }
+                net.states = states;
+                let done = if on { "開始" } else { "停止" };
+                let target = match ids.as_slice() {
+                    [id] => net
+                        .states
+                        .iter()
+                        .find(|state| state.watch.id == *id)
+                        .map_or(String::new(), |state| state.watch.name.clone()),
+                    _ => format!("{}件", ids.len()),
+                };
+                let message = match step {
+                    Some(true) => format!("元に戻し、{target}の監視を{done}しました"),
+                    Some(false) => format!("やり直し、{target}の監視を{done}しました"),
+                    None => format!("{target}の監視を{done}しました"),
+                };
+                match step {
+                    Some(back) => {
+                        net.watch_steps.done(back);
+                        ui::focus_table(window, cx);
+                    }
+                    None => net.watch_steps.push((
+                        Some(WatchItem::Switch(ids.clone(), !on)),
+                        Some(WatchItem::Switch(ids, on)),
+                    )),
+                }
+                app.status(Page::Monitor, message, false, cx);
+            },
+        );
     }
 
     fn watch_of(&self, id: i64) -> Option<Watch> {
@@ -1734,7 +1906,9 @@ impl NetKit {
                 };
                 match step {
                     Some(back) => net.watch_steps.done(back),
-                    None => net.watch_steps.push((before, next)),
+                    None => net
+                        .watch_steps
+                        .push((before.map(WatchItem::Edit), next.map(WatchItem::Edit))),
                 }
                 ui::focus_table(window, cx);
                 app.status(Page::Monitor, message, false, cx);
@@ -2114,7 +2288,7 @@ impl NetKit {
         let can_apply =
             cfg!(any(windows, feature = "review")) && current_config.is_some() && !applying;
         let pane =
-            ui::pane("ip-pane", "変更後の設定", None, cx)
+            ui::pane("ip-pane", "変更後の設定", None::<Button>, cx)
                 .when_some(device, |pane, device| {
                     pane.child(div().text_color(cx.theme().warning).child(format!(
                         "{device} と同じIPを使うと、同じネットワークでは重複します。"
@@ -2758,7 +2932,7 @@ impl NetKit {
             Some(false) => "IP設定をもう一度適用しますか？",
             None => "IP設定を適用しますか？",
         };
-        ui::pane("ip-question", title, None, cx)
+        ui::pane("ip-question", title, None::<Button>, cx)
             .child(ui::fact(
                 "変更するNIC",
                 nic.map_or("不明".to_owned(), |n| n.name.clone()),
@@ -2882,11 +3056,12 @@ impl NetKit {
                             app.replace_nics(list);
                         }
                         app.record_applied(&guid_applied, before, applied, step);
-                        if from_form
-                            && app.nic.as_ref() == Some(&guid_applied)
-                            && app.network.ip_input(cx) == submitted
-                        {
+                        if from_form && app.network.ip_input(cx) == submitted {
                             app.network.ip_base = Some(submitted);
+                            // 適用している間にNICを替えていたら、替えた先の設定を入れる
+                            if app.nic.as_ref() != Some(&guid_applied) {
+                                app.start_ip_form(window, cx);
+                            }
                         } else if read && app.nic.as_ref() == Some(&guid_applied) {
                             // 欄を手で変えていなければ、新しい現在の設定に入れ直す
                             app.start_ip_form(window, cx);
@@ -3163,7 +3338,7 @@ fn watch_cells(state: &State) -> ui::Cells {
     let (status, tone) = match state.state {
         "up" => ("応答あり", Tone::Plain),
         "down" => ("通信断", Tone::Bad),
-        "stopped" => ("停止", Tone::Muted),
+        "stopped" => ("停止中", Tone::Muted),
         _ => ("応答待ち", Tone::Muted),
     };
     vec![

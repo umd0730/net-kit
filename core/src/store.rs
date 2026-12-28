@@ -259,6 +259,13 @@ impl Store {
         )?;
         Ok(id)
     }
+    /// 監視の開始と停止をまとめて書く。途中で失敗したら、どれも変えない
+    pub fn enable_watches(&self, ids: &[i64], enabled: bool) -> Result<()> {
+        let mut c = self.db();
+        let t = c.transaction()?;
+        for id in ids { t.execute("UPDATE watch SET enabled = ?2 WHERE id = ?1", params![id, enabled])?; }
+        Ok(t.commit()?)
+    }
     /// 応答時間の記録も消す。通信断の記録は、後で調べるために残す
     pub fn remove_watch(&self, id: i64) -> Result<()> {
         let mut c = self.db();

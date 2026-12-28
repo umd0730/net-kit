@@ -397,6 +397,7 @@ impl NetKit {
             }
             Page::Nic if !self.sample => self.refresh_nics(false, window, cx),
             Page::Capture => self.refresh_capture(window, cx),
+            Page::Monitor => self.network.held.clear(),
             _ => {}
         }
         cx.notify();
