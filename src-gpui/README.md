@@ -1,0 +1,36 @@
+# Net-Kit GPUI 版
+
+既存の Rust コアを GPUI のネイティブ画面から呼び出す。管理台帳、常時監視、Ping、ARP探索、IP重複調査、ポート確認、パケットキャプチャ、通信テスト、MACアドレス検索、IP設定、ネットワーク情報を左の一覧から開ける。
+
+## 起動
+
+リポジトリのルートで実行する。Rust 1.95 以降が必要。
+
+```sh
+cargo run --release --locked --manifest-path src-gpui/Cargo.toml
+```
+
+Windows では Rust の MSVC ツールチェーンと Visual Studio Build Tools の C++ が必要。通信の取得と NIC の制御は既存の Windows 実装を使う。Npcap の有無と管理者の承認は、キャプチャの開始時に従来と同じ条件で判定する。
+
+Linux では開発用に X11、Vulkan または OpenGL、Fontconfig、XKB の開発ライブラリが必要。台帳、MAC検索、画面表示などを確認できる。Windows 専用の NIC 調査と設定は Windows 上で使う。
+
+Windows の標準の保存先は `%LOCALAPPDATA%\jp.netkit.desktop\net-kit.db`。既存の台帳を使う場合は両アプリを終了してから切り替える。別の保存先で試すには、GPUI 版の引数に `--data-dir` を指定する。
+
+```sh
+cargo run --release --locked --manifest-path src-gpui/Cargo.toml -- --data-dir ./net-kit-test-data
+```
+
+この版の画面は台帳の詳細ペイン、調査ごとの結果表、キャプチャの200件ずつの一覧を使う。同時に持てる実行結果は各調査画面につき1件、キャプチャと通信セッションはアプリ全体で各1件。
+
+## 動作速度の計測
+
+Linux の同一 X11 ディスプレイ上で、`main` のフロントエンドと GPUI のリリースビルドを順番に実行する。別チェックアウトを基準にするときは `NETKIT_MAIN` にそのディレクトリを指定する。基準のチェックアウトに `npm ci` 済みの状態で、以下を実行する。
+
+```sh
+cargo build --release --locked --manifest-path src-gpui/Cargo.toml
+node src-gpui/bench/compare.mjs ./net-kit-benchmark.json
+```
+
+`BROWSER_PATH` で Chromium、`NETKIT_REPEATS` で計測回数を指定できる。ベンチマークは専用の X11 ディスプレイで実行する。Chromium 用に試行ごとの一時プロファイルを作り、測定後に片付ける。
+
+[今回の比較結果](bench/RESULTS.md)と[生データ](bench/results-linux.json)。

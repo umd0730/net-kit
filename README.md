@@ -67,3 +67,7 @@ cd src-tauri && cargo test -p netkit-core  # 通信と保存の処理を試験�
 ```
 
 設計は [docs/DESIGN.md](docs/DESIGN.md)、画面の作り方は [design/DESIGN.md](design/DESIGN.md) にある。
+
+### GPUI 版
+
+ネイティブ画面の起動と `main` との速度比較は [GPUI 版の開発手順](src-gpui/README.md) を参照。
