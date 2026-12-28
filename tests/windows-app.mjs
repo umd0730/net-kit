@@ -68,7 +68,7 @@ try {
     await page.getByRole("row", { name: /試験用の機器/ }).getByRole("checkbox").click()
     await page.getByRole("toolbar").getByRole("button", { name: "Ping" }).click()
     await page.getByText("1 / 1件が応答").waitFor()
-    await page.getByRole("gridcell", { name: "試験用の機器" }).waitFor()
+    await page.getByRole("gridcell", { name: "試験用の機器", exact: true }).waitFor()
   })
   await step(page, "ポートを確認する", async () => {
     await open(page, "ports"); await target(page, ip)
@@ -123,7 +123,7 @@ try {
 
   ;({ app, page, browser, closed } = await launch())
   await step(page, "次の起動で続きから始まる", async () => {
-    await page.getByRole("gridcell", { name: "試験用の機器" }).waitFor()
+    await page.getByRole("gridcell", { name: "試験用の機器", exact: true }).waitFor()
     await open(page, "monitor"); await page.getByText(/^[\d.]+ ms$/).first().waitFor()
   })
   console.log(failed ? `${failed}件が失敗` : "すべて通過")
