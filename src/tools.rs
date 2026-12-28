@@ -151,12 +151,12 @@ const PACKETS: &[ui::Col] = &[
     ui::col("概要", 2.4, 160.),
     ui::col("バイト", 0.2, 72.).right(),
 ];
-// 狭い幅で詳細を開いても、送信元と宛先を見比べられるようにする。番号は詳細の見出しに出る
+// 狭い幅で詳細を開いても、送信元、宛先、種類を見比べられるようにする。番号と日時は詳細に出る
 const PACKETS_NARROW: &[ui::Col] = &[
+    ui::col("送信元", 0.1, 120.),
+    ui::col("宛先", 0.1, 120.),
+    ui::col("種類", 0.1, 88.),
     ui::col("時刻", 0.1, 104.),
-    ui::col("送信元", 0.4, 120.),
-    ui::col("宛先", 0.4, 120.),
-    ui::col("種類", 0.4, 88.),
     ui::col("概要", 2.4, 160.),
     ui::col("バイト", 0.2, 72.).right(),
 ];
@@ -514,7 +514,7 @@ impl NetKit {
             })
             .children(status.ended);
         // 番号の列まで出すと、詳細を開いたときに宛先が入らない幅
-        let slim = ui::cramped(PACKETS, 4, window);
+        let slim = ui::cramped(PACKETS, 5, window);
         let rows = self
             .tools
             .capture_rows
@@ -531,6 +531,8 @@ impl NetKit {
                 ]);
                 if slim {
                     cells.remove(0);
+                    // 時刻を種類の後ろへ移す
+                    cells[..4].rotate_left(1);
                 }
                 cells
             })
@@ -734,6 +736,10 @@ impl NetKit {
         }
         match self.capture_filter(cx) {
             Ok(filter) => {
+                if self.tools.filter != filter {
+                    // 絞り込みに当てはまらないパケットの詳細を残さない
+                    self.tools.detail = None;
+                }
                 self.tools.filter = filter;
                 self.tools.offset = 0;
                 self.clear_status(Page::Capture, cx);
@@ -999,8 +1005,7 @@ impl NetKit {
                     "host",
                     "相手のIPアドレス",
                     "",
-                    // 狭い幅でも、開始と終了のボタンまで1行に収める
-                    (WIDTH_FIELD_SM + WIDTH_FIELD_MD) / 2.,
+                    WIDTH_FIELD_MD,
                     !busy,
                     window,
                     cx,
@@ -1048,37 +1053,40 @@ impl NetKit {
         };
         let omitted = tools.comm_omitted;
         let dropped = tools.dropped();
-        let connection =
-            ui::bar()
-                .child(ui::choice(
-                    "comm-mode",
-                    &[
-                        (Mode::Client, "TCP接続"),
-                        (Mode::Server, "TCP待受"),
-                        (Mode::Udp, "UDP"),
-                    ],
-                    mode,
-                    !busy,
-                    cx,
-                    |app, mode, _, _| app.tools.mode = mode,
-                ))
-                .child(ui::on_enter(inputs, cx, |app, window, cx| {
-                    app.start_comm(window, cx)
-                }))
-                .child(
-                    ui::bar()
-                        .child(
-                            ui::primary("comm-start", start).disabled(busy).on_click(
+        // 狭い幅では、どの方式でも2行にする。方式を替えても下の表が動かない
+        let narrow = ui::room(window) < 2. * WIDTH_FIELD_LG + WIDTH_FIELD_MD;
+        let connection = ui::bar()
+            .when(narrow, |bar| bar.flex_col().items_start())
+            .child(ui::choice(
+                "comm-mode",
+                &[
+                    (Mode::Client, "TCP接続"),
+                    (Mode::Server, "TCP待受"),
+                    (Mode::Udp, "UDP"),
+                ],
+                mode,
+                !busy,
+                cx,
+                |app, mode, _, _| app.tools.mode = mode,
+            ))
+            .child(
+                ui::bar()
+                    .child(ui::on_enter(inputs, cx, |app, window, cx| {
+                        app.start_comm(window, cx)
+                    }))
+                    .child(
+                        ui::bar()
+                            .child(ui::primary("comm-start", start).disabled(busy).on_click(
                                 cx.listener(|app, _, window, cx| app.start_comm(window, cx)),
-                            ),
-                        )
-                        .child(ui::control("comm-stop", "終了").disabled(!busy).on_click(
-                            cx.listener(|app, _, _, cx| {
-                                app.tools.end_comm(&app.backend.comm);
-                                cx.notify();
-                            }),
-                        )),
-                );
+                            ))
+                            .child(ui::control("comm-stop", "終了").disabled(!busy).on_click(
+                                cx.listener(|app, _, _, cx| {
+                                    app.tools.end_comm(&app.backend.comm);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            );
         let mut outgoing = ui::bar();
         let tools = &mut self.tools;
         if mode != Mode::Client {

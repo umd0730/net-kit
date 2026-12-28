@@ -164,10 +164,23 @@ const STATES: &[(Page, &str, Prepare)] = &[
         app.network.scans.entry(Page::Arp).or_default().selected =
             Some((Ipv4Addr::new(192, 168, 3, 77), 0));
     }),
+    (Page::Arp, "狭い幅の詳細", |app, window, cx| {
+        scanned(app, Page::Arp, window, cx);
+        app.network.scans.entry(Page::Arp).or_default().selected =
+            Some((Ipv4Addr::new(192, 168, 3, 77), 0));
+    }),
     (Page::Duplicate, "結果", |app, window, cx| {
         scanned(app, Page::Duplicate, window, cx)
     }),
     (Page::Duplicate, "機器の詳細", |app, window, cx| {
+        scanned(app, Page::Duplicate, window, cx);
+        app.network
+            .scans
+            .entry(Page::Duplicate)
+            .or_default()
+            .selected = Some((Ipv4Addr::new(192, 168, 3, 110), 0));
+    }),
+    (Page::Duplicate, "狭い幅の詳細", |app, window, cx| {
         scanned(app, Page::Duplicate, window, cx);
         app.network
             .scans
@@ -180,6 +193,10 @@ const STATES: &[(Page, &str, Prepare)] = &[
     }),
     (Page::Capture, "取得中", captured),
     (Page::Capture, "パケットの詳細", |app, window, cx| {
+        captured(app, window, cx);
+        app.capture_detail(3, window, cx);
+    }),
+    (Page::Capture, "狭い幅の詳細", |app, window, cx| {
         captured(app, window, cx);
         app.capture_detail(3, window, cx);
     }),
@@ -215,6 +232,9 @@ const STATES: &[(Page, &str, Prepare)] = &[
         });
     }),
     (Page::Comm, "TCP待受", |app, _, _| serve(app)),
+    (Page::Comm, "狭い幅のUDP", |app, _, _| {
+        app.tools.mode = Mode::Udp
+    }),
     (Page::Comm, "記録の詳細", |app, _, _| {
         serve(app);
         app.tools.open_log = Some(3);
@@ -299,12 +319,13 @@ pub fn run(window: &Window, cx: &Context<NetKit>) {
             .map(|(name, dark, width)| (page, name, dark, width, None))
         };
         let scenes = Page::all().filter(|page| wanted(*page)).flat_map(|page| {
-            base(page).into_iter().chain(
-                STATES
-                    .iter()
-                    .filter(move |s| s.0 == page)
-                    .map(|s| (s.0, s.1, false, 1536., Some(s.2))),
-            )
+            base(page)
+                .into_iter()
+                .chain(STATES.iter().filter(move |s| s.0 == page).map(|s| {
+                    let narrow = s.1.starts_with("狭い");
+                    let width = if narrow { 960. } else { 1536. };
+                    (s.0, s.1, false, width, Some(s.2))
+                }))
         });
         for (page, name, dark, width, prepare) in scenes {
             let shown = this.update_in(cx, |app, window, cx| {

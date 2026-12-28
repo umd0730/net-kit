@@ -35,6 +35,8 @@ pub struct ScanState {
     pub received: u32,
     /// 調べる宛先の数と、1つの宛先を調べる回数
     pub targets: u32,
+    /// 調べた宛先。欄の宛先を選び直したかを見分ける
+    sent: Vec<Ipv4Addr>,
     pub rounds: u32,
     /// 最後まで調べたか
     pub finished: bool,
@@ -249,20 +251,21 @@ const PORTS: &[ui::Col] = &[
     ui::col("状態", 1.4, 136.),
     ui::col("接続まで（ms）", 0.6, 120.).right(),
 ];
+// 狭い幅で詳細を開いても、台帳との照合までは残す
 const OWNERS: &[ui::Col] = &[
     ADDRESS,
-    NAME,
+    ui::col("機器名", 1.4, 128.),
+    ui::col("台帳との照合", 0.6, 112.),
     ui::col("MACアドレス", 0.6, 152.),
-    ui::col("台帳との照合", 1., 152.),
-    ui::col("メーカー", 2., 120.),
+    ui::col("メーカー", 2., 176.),
     ui::col("応答回数", 0.4, 88.).right(),
 ];
 const WATCHES: &[ui::Col] = &[
     ui::col("状態", 0.2, 88.),
     ui::col("機器名", 3., 176.),
-    ui::col("応答（ms）", 0.2, 88.).right(),
-    ui::col("続いている時間", 0.4, 120.).right(),
-    ui::col("理由", 1., 104.),
+    ui::col("応答（ms）", 0.2, 96.).right(),
+    ui::col("続いている時間", 0.4, 116.).right(),
+    ui::col("理由", 1., 96.),
     ADDRESS,
     ui::col("方法", 0.6, 88.),
 ];
@@ -524,7 +527,7 @@ impl NetKit {
                     let mac = arp.then(|| row[1].text.clone());
                     if let Some(mac) = &mac {
                         row.insert(
-                            2,
+                            1,
                             compare(
                                 names.get(ip).map(|d| &d.1),
                                 mac,
@@ -544,15 +547,17 @@ impl NetKit {
         let rows = Rc::new(rows);
         let targets = ui::grouped(state.targets);
         // 欄に入りきらない宛先も、送る前に数で確かめられるようにする
-        let entered = addr::parse_targets(&normalized(&state.fields.get("targets", cx)))
-            .map_or(0, |list| list.len());
+        let list =
+            addr::parse_targets(&normalized(&state.fields.get("targets", cx))).unwrap_or_default();
+        let entered = list.len();
+        let changed = !state.sent.is_empty() && list != state.sent;
         let progress = match page {
             Page::Ping | Page::Ports
                 if entered > 0
                     && (state.targets == 0
                         || self.network.picking_targets
                         // 送った後に宛先を選び直したら、次に送る数を見せる
-                        || state.stop.is_none() && entered as u64 != u64::from(state.targets)) =>
+                        || state.stop.is_none() && changed) =>
             {
                 format!("宛先 {}件を選択中", ui::grouped(entered))
             }
@@ -941,9 +946,9 @@ impl NetKit {
             }
         };
         let (targets, rounds) = match &spec {
-            Scan::Ping(spec) => (spec.targets.len(), spec.count),
-            Scan::Ports(spec) => (spec.targets.len(), spec.ports.len() as u32),
-            Scan::Arp(spec) => (spec.targets.len(), spec.rounds),
+            Scan::Ping(spec) => (spec.targets.clone(), spec.count),
+            Scan::Ports(spec) => (spec.targets.clone(), spec.ports.len() as u32),
+            Scan::Arp(spec) => (spec.targets.clone(), spec.rounds),
         };
         let own_mac = (self.nics.iter())
             .find(|nic| Some(&nic.guid) == self.nic.as_ref())
@@ -964,7 +969,8 @@ impl NetKit {
         state.selected = None;
         state.own.clear();
         state.own_mac = own_mac;
-        state.targets = targets as u32;
+        state.targets = targets.len() as u32;
+        state.sent = targets;
         state.rounds = rounds;
         state.finished = false;
         state.received = 0;
@@ -1507,14 +1513,21 @@ impl NetKit {
                     net.discard_watch();
                 }
                 // 戻して監視がなくなったら、新しい監視の書きかけにする
+                // 新しい監視の書きかけが別にあれば、消さずに両方残す。やり直せば、その監視の書きかけも戻る
+                let free = !net.watch_drafts.contains_key(&0);
                 if next.is_none()
+                    && free
                     && let Some(draft) = net.watch_drafts.remove(&id).filter(|_| kept)
                 {
                     net.watch_drafts.insert(0, draft);
                 }
                 // 書きかけが新しい監視のものか、一覧にある監視のものか
-                let new = editing == 0 || next.is_none() && editing == id;
+                let new = editing == 0 || next.is_none() && editing == id && free;
+                let hidden = next.is_none() && editing == id && !free;
                 let message = match (&next, step) {
+                    (None, Some(_)) if kept && hidden => {
+                        "監視を取り消しました。やり直すと、この監視の書きかけも戻ります"
+                    }
                     (None, Some(_)) if kept && new => {
                         "監視を取り消しました。書きかけの内容は「監視を追加」に残しています"
                     }

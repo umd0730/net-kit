@@ -668,10 +668,14 @@ pub fn scroll_to_end(id: &'static str, cx: &mut App) {
     }
 }
 
+/// 左の一覧と余白を除いた、画面の中身の幅
+pub fn room(window: &Window) -> f32 {
+    f32::from(window.viewport_size().width) - WIDTH_NAV - 2. * SPACING_6
+}
+
 /// 詳細を開くと、前から count 列が表に入らなくなる幅か
 pub fn cramped(cols: &[Col], count: usize, window: &Window) -> bool {
-    let room = f32::from(window.viewport_size().width) - WIDTH_NAV - 2. * SPACING_6 - WIDTH_PANE;
-    cols.iter().take(count).map(|col| col.min).sum::<f32>() > room
+    cols.iter().take(count).map(|col| col.min).sum::<f32>() > room(window) - WIDTH_PANE
 }
 
 /// その行を選んでいる行にして、見える所まで送る
@@ -804,10 +808,7 @@ impl Table {
         let accent = cx.theme().accent;
         let ring = cx.theme().ring;
         let following = self.follow.is_some();
-        let full = f32::from(window.viewport_size().width)
-            - WIDTH_NAV
-            - 2. * SPACING_6
-            - if self.beside { WIDTH_PANE } else { 0. };
+        let full = room(window) - if self.beside { WIDTH_PANE } else { 0. };
         // 入りきらない後ろの列は出さない。残りの列の文字を読めるようにする
         let widths = layout(
             self.cols,
