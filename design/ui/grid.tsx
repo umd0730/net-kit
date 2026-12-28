@@ -471,7 +471,8 @@ export function Grid<T>(p: Props<T>) {
                 <div key={key} role="row" data-line={key} data-group={g.name ?? ""} data-row={key} aria-selected={on || open} className={cn("grid grid-cols-(--cols) border-b border-border", !many && "group/row", tone, !(on || open || many) && "hover:bg-hover", p.flash?.has(key) && "animate-flash")}>
                   <div role="gridcell" className={cn("group/gutter sticky left-0 z-pin flex h-row items-center justify-end gap-1 pr-2", tone, p.flash?.has(key) && "animate-flash")}>
                     {p.onMove && !sort && <span aria-hidden title="引いて移動。キーボードでは Alt+↑↓" onPointerDown={grab(key)} className="flex h-row cursor-grab touch-none items-center text-text-muted opacity-0 transition-opacity group-hover/gutter:opacity-100 group-hover/row:opacity-100"><GripVertical className="size-4" /></span>}
-                    {onSelected && <Checkbox aria-label={`${p.rowName(r)}を選択`} checked={on} onClick={(e) => check(key, e.shiftKey)} className={cn("transition-opacity", !on && !selected!.size && "opacity-0 focus-visible:opacity-100 group-hover/gutter:opacity-100 group-hover/row:opacity-100")} />}
+                    {/* Tab は行の数だけ止めず、すぐ表のカーソルへ進む。キーボードでは Shift+Space で選ぶ */}
+                    {onSelected && <Checkbox tabIndex={-1} aria-label={`${p.rowName(r)}を選択`} checked={on} onClick={(e) => check(key, e.shiftKey)} className={cn("transition-opacity", !on && !selected!.size && "opacity-0 focus-visible:opacity-100 group-hover/gutter:opacity-100 group-hover/row:opacity-100")} />}
                   </div>
                   {columns.map((c, j) => {
                     const bad = c.error?.(r), edit = canEdit(c, r)

@@ -7,6 +7,8 @@
     "predev": "node design/scripts/setup-hooks.mjs",
     "dev": "vite",
     "catalog": "vite --open /design/catalog/index.html",
+    "app": "tauri dev",
+    "app:build": "tauri build",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "audit:ui": "node design/scripts/audit-ui.mjs",

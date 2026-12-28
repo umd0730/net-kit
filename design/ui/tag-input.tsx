@@ -40,7 +40,7 @@ export function TagInput({ value, onChange, clean = (s) => s.trim(), check, disa
         )
       })}
       <input
-        ref={input} {...props} disabled={disabled} value={text} autoComplete="off" spellCheck={false}
+        ref={input} {...props} data-idle={text ? undefined : ""} disabled={disabled} value={text} autoComplete="off" spellCheck={false}
         onChange={(e) => { if (!composing.current && /[,、，]/.test(e.target.value)) add(e.target.value); else setText(e.target.value) }}
         onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }}
         onPaste={(e) => { const s = e.clipboardData.getData("text"); if (/[\n\t,、]/.test(s)) { e.preventDefault(); add(s) } }}
