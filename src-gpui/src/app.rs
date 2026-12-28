@@ -3,18 +3,22 @@ use crate::{
     backend::{Backend, Initial},
     device::Devices,
     network::Network,
+    tokens,
     tools::Tools,
     ui,
 };
 use gpui::{prelude::*, *};
-use gpui_component::{ActiveTheme, input::InputState};
+use gpui_component::{ActiveTheme, Selectable, input::InputState, popover::Popover};
 use netkit_core::{
     Error, Result,
     os::{self, Nic},
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
     future::Future,
+    net::Ipv4Addr,
+    ops::RangeInclusive,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -59,6 +63,24 @@ impl Page {
             .flat_map(|(_, pages)| pages.iter().copied())
     }
 
+    /// 画面の審査で使う名前。src/main.tsx の画面と同じにする
+    #[cfg(feature = "review")]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Ledger => "ledger",
+            Self::Monitor => "monitor",
+            Self::Ping => "ping",
+            Self::Arp => "arp",
+            Self::Duplicate => "duplicate",
+            Self::Ports => "ports",
+            Self::Capture => "capture",
+            Self::Comm => "comm",
+            Self::Mac => "mac",
+            Self::Ip => "ip",
+            Self::Nic => "nic",
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Self::Ledger => "管理台帳",
@@ -77,7 +99,11 @@ impl Page {
 }
 
 #[derive(Default)]
-pub struct Fields(HashMap<&'static str, Entity<InputState>>);
+pub struct Fields(
+    HashMap<&'static str, Entity<InputState>>,
+    /// 直前に読み取れなかった欄
+    Cell<Option<&'static str>>,
+);
 
 impl Fields {
     pub fn field(
@@ -89,11 +115,25 @@ impl Fields {
         window: &mut Window,
         cx: &mut App,
     ) -> Div {
+        self.field_if(key, label, default, width, true, window, cx)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn field_if(
+        &mut self,
+        key: &'static str,
+        label: &'static str,
+        default: &str,
+        width: f32,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
         let input = self
             .0
             .entry(key)
             .or_insert_with(|| ui::input(default.to_owned(), window, cx));
-        ui::field(label, input, width)
+        ui::field_if(label, input, width, enabled, cx)
     }
 
     pub fn get(&self, key: &'static str, cx: &App) -> SharedString {
@@ -124,16 +164,63 @@ impl Fields {
         }
     }
 
-    pub fn number<T: std::str::FromStr>(
+    pub fn values<const N: usize>(&self, keys: [&'static str; N], cx: &App) -> [String; N] {
+        keys.map(|key| self.get(key, cx).to_string())
+    }
+
+    pub fn put<const N: usize>(
+        &mut self,
+        keys: [&'static str; N],
+        values: [String; N],
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for (key, value) in keys.into_iter().zip(values) {
+            self.set(key, value, window, cx);
+        }
+    }
+
+    /// 読み取れなかった欄へ移る
+    pub fn focus_wrong(&self, window: &mut Window, cx: &mut App) {
+        if let Some(key) = self.1.take() {
+            self.focus(key, window, cx);
+        }
+    }
+
+    pub fn wrong(&self, key: &'static str, message: impl Into<String>) -> Error {
+        self.1.set(Some(key));
+        Error::invalid(message)
+    }
+
+    pub fn ip(&self, key: &'static str, name: &str, cx: &App) -> Result<Ipv4Addr> {
+        crate::device::normalized(&self.get(key, cx))
+            .trim()
+            .parse()
+            .map_err(|_| self.wrong(key, format!("{name}は 192.168.1.10 の形で入力してください")))
+    }
+
+    /// 範囲の中の整数を読む。name には、欄の名前を書く
+    pub fn number<T: TryFrom<u32>>(
         &self,
         key: &'static str,
         name: &str,
+        range: RangeInclusive<u32>,
+        unit: &str,
         cx: &App,
     ) -> Result<T> {
         crate::device::normalized(&self.get(key, cx))
             .trim()
             .parse()
-            .map_err(|_| Error::invalid(format!("{name}を確認してください")))
+            .ok()
+            .filter(|value| range.contains(value))
+            .and_then(|value| T::try_from(value).ok())
+            .ok_or_else(|| {
+                let (low, high) = (ui::grouped(*range.start()), ui::grouped(*range.end()));
+                self.wrong(
+                    key,
+                    format!("{name}は {low}〜{high}{unit} の整数で入力してください"),
+                )
+            })
     }
 }
 
@@ -154,9 +241,9 @@ pub struct NetKit {
     pub benchmark: bool,
     monitor_error: Arc<Mutex<Option<String>>>,
     notices: HashMap<Page, Notice>,
-    dark: bool,
-    picking_nic: bool,
-    focus: FocusHandle,
+    pub dark: bool,
+    pub picking_nic: bool,
+    pub focus: FocusHandle,
     closing: bool,
 }
 
@@ -234,6 +321,7 @@ impl NetKit {
             let executor = cx.background_executor().clone();
             cx.spawn_in(window, async move |this, cx| {
                 let mut previous_awake = false;
+                let mut watched = (Vec::new(), 0);
                 loop {
                     executor.timer(Duration::from_millis(500)).await;
                     if this
@@ -243,7 +331,14 @@ impl NetKit {
                                 os::keep_awake(awake);
                                 previous_awake = awake;
                             }
+                            view.network.states = view.backend.monitor.states();
                             if view.page == Page::Monitor {
+                                // 通信断と復旧、1分ごとの記録を、開いたままの画面にも出す
+                                let now = (view.network.changes(), netkit_core::now_ms() / 60_000);
+                                if watched != now {
+                                    watched = now;
+                                    view.load_watch_history(window, cx);
+                                }
                                 cx.notify();
                             }
                             if view.page == Page::Capture {
@@ -259,6 +354,9 @@ impl NetKit {
             .detach();
         }
         if benchmark {
+            #[cfg(feature = "review")]
+            crate::review::run(window, cx);
+            #[cfg(not(feature = "review"))]
             crate::benchmark::run(window, cx);
         }
         view
@@ -268,8 +366,14 @@ impl NetKit {
         self.page = page;
         self.picking_nic = false;
         match page {
-            Page::Ip => self.load_profiles(window, cx),
-            Page::Nic if !self.benchmark => self.refresh_nics(window, cx),
+            Page::Ip => {
+                self.load_profiles(window, cx);
+                self.start_ip_form(window, cx);
+                if !self.benchmark {
+                    self.refresh_nics(false, window, cx);
+                }
+            }
+            Page::Nic if !self.benchmark => self.refresh_nics(false, window, cx),
             Page::Capture => self.refresh_capture(window, cx),
             _ => {}
         }
@@ -440,13 +544,111 @@ impl NetKit {
         self.nics = list;
     }
 
+    fn nic_picker(&self, label: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        let (accent, ring) = (cx.theme().accent, cx.theme().ring);
+        let nics = self
+            .nics
+            .iter()
+            .map(|nic| {
+                let address = if nic.up {
+                    nic.addresses
+                        .first()
+                        .map_or("IPアドレスなし".into(), |a| a.ip.to_string())
+                } else {
+                    "切断".into()
+                };
+                let label = format!("{}　{address}", nic.name);
+                (
+                    nic.guid.clone(),
+                    label,
+                    Some(&nic.guid) == self.nic.as_ref(),
+                )
+            })
+            .collect::<Vec<_>>();
+        Popover::new("nic-popover")
+            .open(self.picking_nic)
+            .on_open_change(cx.listener(|view, open, _, cx| {
+                view.picking_nic = *open;
+                cx.notify();
+            }))
+            .trigger_style(StyleRefinement::default().w_full())
+            .trigger(
+                ui::control("nic-picker", label)
+                    .w_full()
+                    .when(self.picking_nic, |button| {
+                        button.bg(accent).border_color(ring)
+                    }),
+            )
+            .content(move |_, _, _| {
+                let list = nics.iter().map(|(guid, label, selected)| {
+                    let (guid, entity) = (guid.clone(), entity.clone());
+                    ui::control(format!("select-nic-{guid}"), label.clone())
+                        .selected(*selected)
+                        .when(*selected, |button| button.bg(accent).border_color(ring))
+                        .on_click(move |_, window, cx| {
+                            entity.update(cx, |view, cx| {
+                                view.nic = Some(guid.clone());
+                                view.picking_nic = false;
+                                view.start_ip_form(window, cx);
+                                cx.notify();
+                            });
+                        })
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(nics.is_empty(), |menu| {
+                        menu.child("このPCにNICが見つかりません")
+                    })
+                    .children(list)
+            })
+    }
+
+    /// 開いている詳細を閉じ、入力途中の値を捨てる
+    fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.page {
+            Page::Ledger => self.devices.discard(),
+            Page::Monitor => self.network.discard_watch(),
+            Page::Capture => self.tools.detail = None,
+            Page::Nic => self.network.open_nic = None,
+            page => {
+                if let Some(scan) = self.network.scans.get_mut(&page) {
+                    scan.selected = None;
+                }
+            }
+        }
+        if matches!(self.page, Page::Ledger | Page::Monitor) {
+            self.clear_status(self.page, cx);
+        }
+        ui::focus_table(window, cx);
+        cx.notify();
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        let back = match stroke.key.as_str() {
+            "escape" => return self.close_pane(window, cx),
+            "z" if stroke.modifiers.control => !stroke.modifiers.shift,
+            "y" if stroke.modifiers.control => false,
+            _ => return,
+        };
+        match self.page {
+            Page::Ledger => self.step_ledger(back, window, cx),
+            Page::Monitor => self.step_watch(back, window, cx),
+            Page::Ip => self.step_profile(back, window, cx),
+            _ => {}
+        }
+    }
+
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let nic = self
             .nics
             .iter()
             .find(|n| Some(&n.guid) == self.nic.as_ref());
         let label = nic
-            .map_or("NIC がありません", |n| n.name.as_str())
+            .map_or("NICがありません", |n| n.name.as_str())
             .to_owned();
         let address = nic
             .and_then(|n| n.addresses.first())
@@ -456,7 +658,7 @@ impl NetKit {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(224.))
+            .w(px(tokens::WIDTH_NAV))
             .h_full()
             .overflow_y_scroll()
             .p_4()
@@ -466,36 +668,17 @@ impl NetKit {
             .border_color(cx.theme().border)
             .child(
                 div()
-                    .text_size(px(16.))
+                    .text_size(px(tokens::TEXT_HEADING))
                     .font_weight(FontWeight::BOLD)
                     .child("Net-Kit"),
             )
             .child(
                 div()
                     .text_color(cx.theme().muted_foreground)
-                    .child("調査に使う NIC"),
+                    .child("調査に使うNIC"),
             )
-            .child(
-                ui::control("nic-picker", label)
-                    .w_full()
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.picking_nic = !view.picking_nic;
-                        cx.notify();
-                    })),
-            )
+            .child(self.nic_picker(label, cx))
             .child(div().text_color(cx.theme().muted_foreground).child(address))
-            .when(self.picking_nic, |nav| {
-                nav.children(self.nics.iter().map(|nic| {
-                    let guid = nic.guid.clone();
-                    ui::control(format!("select-nic-{guid}"), nic.name.clone()).on_click(
-                        cx.listener(move |view, _, _, cx| {
-                            view.nic = Some(guid.clone());
-                            view.picking_nic = false;
-                            cx.notify();
-                        }),
-                    )
-                }))
-            })
             .children(Page::GROUPS.iter().map(|(name, pages)| {
                 div()
                     .flex()
@@ -517,9 +700,9 @@ impl NetKit {
                             .id(page.title())
                             .flex()
                             .items_center()
-                            .h(px(32.))
+                            .h(px(tokens::HEIGHT_CONTROL))
                             .px_2()
-                            .rounded(px(4.))
+                            .rounded(px(tokens::SPACING_1))
                             .child(page.title())
                             .when(active, |row| {
                                 row.bg(highlight).font_weight(FontWeight::BOLD)
@@ -528,7 +711,7 @@ impl NetKit {
                         let open = ui::row_callback(cx, move |view, _, window, cx| {
                             view.go(page, window, cx)
                         });
-                        ui::activate(row, highlight, move |window, cx| open(0, window, cx))
+                        ui::activate(row, cx.theme().ring, move |window, cx| open(0, window, cx))
                     }))
             }))
     }
@@ -544,7 +727,7 @@ impl Render for NetKit {
             Page::Comm => self.comm_screen(window, cx),
             Page::Mac => self.mac_screen(window, cx),
             Page::Ip => self.ip_screen(window, cx),
-            Page::Nic => self.nic_screen(cx),
+            Page::Nic => self.nic_screen(window, cx),
         };
         let notice = self.notices.get(&self.page).cloned().or_else(|| {
             if self.page != Page::Monitor {
@@ -564,10 +747,11 @@ impl Render for NetKit {
             .flex()
             .size_full()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .font_family(cx.theme().font_family.clone())
-            .text_size(px(14.))
+            .text_size(px(tokens::TEXT_BODY))
             .child(self.sidebar(cx))
             .child(
                 div()
@@ -581,14 +765,14 @@ impl Render for NetKit {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .h(px(48.))
+                            .h(px(tokens::HEIGHT_BAR))
                             .flex_none()
                             .px_6()
                             .border_b_1()
                             .border_color(cx.theme().border)
                             .child(
                                 div()
-                                    .text_size(px(16.))
+                                    .text_size(px(tokens::TEXT_HEADING))
                                     .font_weight(FontWeight::BOLD)
                                     .child(self.page.title()),
                             )
@@ -619,17 +803,20 @@ impl Render for NetKit {
                             .p_6()
                             .gap_3()
                             .child(body)
-                            .child(div().h(px(24.)).flex_none().truncate().when_some(
-                                notice,
-                                |row, notice| {
-                                    let color = if notice.error {
-                                        cx.theme().danger
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    };
-                                    row.text_color(color).child(notice.message)
-                                },
-                            )),
+                            .child(
+                                div()
+                                    .h(px(tokens::SPACING_6))
+                                    .flex_none()
+                                    .truncate()
+                                    .when_some(notice, |row, notice| {
+                                        let color = if notice.error {
+                                            cx.theme().danger
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        };
+                                        row.text_color(color).child(notice.message)
+                                    }),
+                            ),
                     ),
             )
     }

@@ -3,21 +3,22 @@ use crate::{
     app::{Fields, NetKit, Page},
     backend::{Scan, ScanEvent},
     device::normalized,
-    ui,
+    tokens::*,
+    ui::{self, Tone},
 };
 use gpui::{prelude::*, *};
-use gpui_component::ActiveTheme;
-use gpui_component::Disableable;
+use gpui_component::{ActiveTheme, Disableable, switch::Switch};
 use netkit_core::{
     Error, Result, addr,
     ipconfig::{Cidr, IpConfig},
+    monitor::State,
     now_ms,
     os::{self, Reply},
     scan,
     store::{Bucket, IpChange, Outage, Profile, Watch},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::Ipv4Addr,
     rc::Rc,
     time::Duration,
@@ -25,33 +26,157 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
-struct ScanState {
-    fields: Fields,
+pub struct ScanState {
+    pub fields: Fields,
     rows: BTreeMap<(Ipv4Addr, u16), ui::Cells>,
+    pub pings: BTreeMap<Ipv4Addr, Vec<Reply>>,
     stop: Option<CancellationToken>,
     method: &'static str,
-    received: u32,
-    total: u32,
-    registration: Option<(Ipv4Addr, scan::Owner)>,
-    owners: BTreeMap<Ipv4Addr, Vec<scan::Owner>>,
+    pub received: u32,
+    /// 調べる宛先の数と、1つの宛先を調べる回数
+    pub targets: u32,
+    pub rounds: u32,
+    /// 最後まで調べたか
+    pub finished: bool,
+    open_only: bool,
+    /// NIC から決めて入れた宛先。NIC を替えたら入れ直す
+    subnet: String,
+    pub selected: Option<Ipv4Addr>,
+    /// 調べた範囲にある、このPCのIPアドレス
+    own: Option<Ipv4Addr>,
+    /// 調べるのに使った、このPCのNICのMACアドレス
+    pub own_mac: String,
+    pub owners: BTreeMap<Ipv4Addr, Vec<scan::Owner>>,
+}
+
+/// 変更の前と後。追加は前が、削除は後がない
+type Step<T> = (Option<T>, Option<T>);
+
+/// Ctrl+Z で戻す操作
+pub struct History<T> {
+    undo: Vec<Step<T>>,
+    redo: Vec<Step<T>>,
+}
+
+impl<T> Default for History<T> {
+    fn default() -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+}
+
+impl<T: Clone> History<T> {
+    fn push(&mut self, step: Step<T>) {
+        self.undo.push(step);
+        self.redo.clear();
+        if self.undo.len() > 20 {
+            self.undo.remove(0);
+        }
+    }
+
+    /// 次に戻す（やり直す）操作と、その結果あるべき値
+    fn peek(&self, back: bool) -> Option<Step<T>> {
+        let (before, after) = if back { &self.undo } else { &self.redo }.last()?.clone();
+        Some(if back {
+            (after, before)
+        } else {
+            (before, after)
+        })
+    }
+
+    fn done(&mut self, back: bool) {
+        let (from, to) = if back {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        to.extend(from.pop());
+    }
+}
+
+const WATCH_KEYS: [&str; 6] = ["name", "host", "port", "interval", "timeout", "fails"];
+const IP_KEYS: [&str; 5] = ["addresses", "gateways", "dns", "name", "group"];
+
+/// 監視の入力欄の値
+#[derive(Clone, PartialEq)]
+struct WatchForm {
+    values: [String; 6],
+    tcp: bool,
+    enabled: bool,
+}
+
+impl WatchForm {
+    fn of(watch: Option<&Watch>) -> Self {
+        match watch {
+            Some(w) => Self {
+                values: [
+                    w.name.clone(),
+                    w.host.to_string(),
+                    if w.port > 0 {
+                        w.port.to_string()
+                    } else {
+                        String::new()
+                    },
+                    w.interval_ms.to_string(),
+                    w.timeout_ms.to_string(),
+                    w.fails.to_string(),
+                ],
+                tcp: w.method == "tcp",
+                enabled: w.enabled,
+            },
+            None => Self {
+                values: ["", "", "", "1000", "1000", "3"].map(str::to_owned),
+                tcp: false,
+                enabled: true,
+            },
+        }
+    }
+}
+
+/// IP設定の入力欄の値
+#[derive(Clone, PartialEq)]
+struct IpForm {
+    values: [String; 5],
+    fixed: bool,
+    active: Option<i64>,
+}
+
+/// IP設定の画面で戻せるもの。欄の値を写す操作と、登録の変更を同じ順に戻す
+#[derive(Clone)]
+enum IpItem {
+    Form(IpForm),
+    Profile(Profile),
 }
 
 #[derive(Default)]
 pub struct Network {
-    scans: HashMap<Page, ScanState>,
+    pub states: Vec<State>,
+    pub scans: HashMap<Page, ScanState>,
     watch: Fields,
-    selected_watch: Option<i64>,
+    pub selected_watch: Option<i64>,
     editing_watch: bool,
     watch_enabled: bool,
-    history: bool,
-    buckets: Vec<Bucket>,
-    outages: Vec<Outage>,
-    ip: Fields,
+    watch_tcp: bool,
+    watch_steps: History<Watch>,
+    saving_watch: bool,
+    /// 保存せずに別の行へ移ったときの、書きかけの値
+    watch_drafts: HashMap<i64, WatchForm>,
+    pub history: bool,
+    pub buckets: Vec<Bucket>,
+    pub outages: Vec<Outage>,
+    pub ip: Fields,
+    ip_fixed: bool,
     profiles: Vec<Profile>,
+    ip_steps: History<IpItem>,
+    /// NIC から写した値。手で変えていなければ、NIC を替えたときに入れ直す
+    ip_base: Option<IpForm>,
     ip_changes: Vec<IpChange>,
     active_profile: Option<i64>,
-    settings_history: bool,
+    pub settings_history: bool,
     pub applying: bool,
+    pub open_nic: Option<String>,
 }
 
 impl Network {
@@ -64,6 +189,157 @@ impl Network {
                 stop.cancel();
             }
         }
+    }
+    fn ip_input(&self, cx: &App) -> IpForm {
+        IpForm {
+            values: self.ip.values(IP_KEYS, cx),
+            fixed: self.ip_fixed,
+            active: self.active_profile,
+        }
+    }
+
+    /// 状態が変わったかを見分けるための一覧
+    pub fn changes(&self) -> Vec<(i64, &'static str)> {
+        self.states.iter().map(|s| (s.watch.id, s.state)).collect()
+    }
+
+    /// 書きかけを捨てて閉じる
+    pub fn discard_watch(&mut self) {
+        self.watch_drafts
+            .remove(&self.selected_watch.unwrap_or_default());
+        self.close_watch();
+    }
+
+    pub fn close_watch(&mut self) {
+        self.editing_watch = false;
+        self.selected_watch = None;
+        self.buckets.clear();
+    }
+}
+
+const NAME: ui::Col = ui::col("機器名", 2., 136.);
+const ADDRESS: ui::Col = ui::col("IPアドレス", 0.6, 116.);
+const PING: &[ui::Col] = &[
+    ADDRESS,
+    NAME,
+    ui::col("結果", 1., 104.),
+    ui::col("応答", 0.5, 72.).right(),
+    ui::col("平均（ms）", 0.6, 96.).right(),
+    ui::col("最小（ms）", 0.6, 96.).right(),
+    ui::col("最大（ms）", 0.6, 96.).right(),
+];
+const PORTS: &[ui::Col] = &[
+    ADDRESS,
+    NAME,
+    ui::col("ポート", 0.4, 72.).right(),
+    ui::col("状態", 1., 104.),
+    ui::col("接続まで（ms）", 0.6, 120.).right(),
+    ui::col("理由", 1.4, 120.),
+];
+const OWNERS: &[ui::Col] = &[
+    ADDRESS,
+    NAME,
+    ui::col("MACアドレス", 0.6, 152.),
+    ui::col("台帳との照合", 1., 152.),
+    ui::col("メーカー", 2., 120.),
+    ui::col("応答回数", 0.4, 88.).right(),
+];
+const WATCHES: &[ui::Col] = &[
+    ui::col("状態", 0.6, 88.),
+    NAME,
+    ui::col("応答（ms）", 0.6, 96.).right(),
+    ui::col("続いている時間", 0.8, 120.).right(),
+    ui::col("理由", 1.4, 120.),
+    ADDRESS,
+    ui::col("方法", 0.6, 88.),
+];
+const OUTAGES: &[ui::Col] = &[
+    ui::col("通信断", 0.6, 160.),
+    NAME,
+    ui::col("復旧", 0.6, 160.),
+    ui::col("止まった時間", 0.6, 112.).right(),
+    ui::col("理由", 1.4, 120.),
+    ADDRESS,
+];
+const PROFILES: &[ui::Col] = &[
+    ui::col("設定名", 2., 144.),
+    ui::col("IPアドレス", 1., 136.),
+    ui::col("設備", 1., 88.),
+];
+const CHANGES: &[ui::Col] = &[
+    ui::col("日時", 0.6, 160.),
+    ui::col("変更前", 1., 144.),
+    ui::col("変更後", 1., 144.),
+    ui::col("設定名", 1., 136.),
+    ui::col("NIC", 1., 104.),
+];
+const NICS: &[ui::Col] = &[
+    ui::col("NIC", 1., 120.),
+    ui::col("状態", 0.4, 72.),
+    ui::col("IPアドレス", 0.8, 192.),
+    ui::col("割り当て", 0.4, 80.),
+    ui::col("エラー", 0.4, 72.).right(),
+    ui::col("リンク速度", 0.4, 96.).right(),
+    ui::col("説明", 2.4, 160.),
+];
+
+/// 1つの宛先への Ping を1行にまとめる
+fn ping_row(ip: Ipv4Addr, name: SharedString, replies: &[Reply], count: u32) -> ui::Cells {
+    let times = replies
+        .iter()
+        .filter_map(|reply| match reply {
+            Reply::Ok { rtt, .. } => Some(*rtt),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let known = !name.is_empty();
+    let bad = if known || !times.is_empty() {
+        Tone::Bad
+    } else {
+        // 範囲を調べたときの、台帳にない空きアドレスは異常ではない
+        Tone::Muted
+    };
+    let result = if times.len() == replies.len() {
+        "応答あり".into()
+    } else if !times.is_empty() {
+        ui::toned("一部失敗", bad)
+    } else {
+        ui::toned(replies.last().map_or("待機中".into(), reply_text), bad)
+    };
+    let time = |value: Option<u32>| value.map_or("".into(), |value| format_ms(value).into());
+    let average = (!times.is_empty()).then(|| {
+        (times.iter().map(|time| u64::from(*time)).sum::<u64>() / times.len() as u64) as u32
+    });
+    vec![
+        ip.to_string().into(),
+        name.into(),
+        result,
+        format!("{}/{count}", times.len()).into(),
+        time(average),
+        time(times.iter().min().copied()),
+        time(times.iter().max().copied()),
+    ]
+}
+
+fn reply_text(reply: &Reply) -> String {
+    match reply {
+        Reply::Ok { .. } => "応答あり".into(),
+        Reply::Timeout => "応答なし".into(),
+        Reply::Unreachable { .. } => "到達不能".into(),
+        Reply::Failed { message } => message.clone(),
+    }
+}
+
+/// 応答した機器のMACアドレスを、台帳と比べる
+/// own は、このPCのIPアドレスのときだけ、このPCのMACアドレスを渡す
+fn compare(registered: Option<&String>, mac: &str, own: Option<&String>) -> ui::Cell {
+    match registered {
+        _ if own.is_some_and(|own| own == mac) => ui::toned("このPC", Tone::Muted),
+        _ if own.is_some() => ui::toned("このPCと違う機器", Tone::Bad),
+        None => ui::toned("台帳にない", Tone::Muted),
+        Some(registered) if registered.is_empty() => ui::toned("MAC未登録", Tone::Muted),
+        Some(registered) if registered == mac => "一致".into(),
+        Some(_) => ui::toned("台帳と違う機器", Tone::Bad),
     }
 }
 
@@ -98,85 +374,218 @@ impl NetKit {
         self.go(page, window, cx);
     }
 
+    /// 選んだ NIC と同じネットワークの範囲
+    fn subnet(&self) -> String {
+        self.nics
+            .iter()
+            .find(|nic| Some(&nic.guid) == self.nic.as_ref())
+            .and_then(|nic| nic.addresses.first())
+            .map_or(String::new(), |address| {
+                // 広いネットワークでも、最初から調べるのは256台分までにする
+                let prefix = address.prefix.clamp(24, 32);
+                let network = u32::from(address.ip)
+                    & u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+                format!("{}/{prefix}", Ipv4Addr::from(network))
+            })
+    }
+
     pub fn scan_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let page = self.page;
         let arp = matches!(page, Page::Arp | Page::Duplicate);
+        let subnet = if arp { self.subnet() } else { String::new() };
+        let names = self
+            .devices
+            .ledger
+            .devices
+            .iter()
+            .filter_map(|device| {
+                Some((
+                    device.ip.parse().ok()?,
+                    (device.name.clone().into(), device.mac.clone()),
+                ))
+            })
+            .collect::<HashMap<Ipv4Addr, (SharedString, String)>>();
         let state = self.network.scans.entry(page).or_default();
         let fields = &mut state.fields;
+        if arp && subnet != state.subnet {
+            if fields.get("targets", cx) == state.subnet {
+                fields.set("targets", subnet.clone(), window, cx);
+            }
+            state.subnet = subnet.clone();
+        }
         let running = state.stop.is_some();
-        let mut form = ui::bar().child(fields.field(
+        let mut inputs = ui::bar().child(fields.field(
             "targets",
-            "宛先（IPv4・範囲・CIDR）",
-            if arp { "192.168.3.0/24" } else { "" },
-            280.,
+            "宛先（例 192.168.3.1-50, 192.168.3.0/24）",
+            &subnet,
+            WIDTH_FIELD_LG,
             window,
             cx,
         ));
-        if page == Page::Ports {
-            form = form.child(fields.field("ports", "ポート", "80, 443", 140., window, cx));
-        }
-        if page == Page::Ping {
-            form = form
-                .child(fields.field("count", "送信回数", "4", 84., window, cx))
-                .child(fields.field("interval", "間隔（ms）", "1000", 100., window, cx))
-                .child(fields.field("size", "サイズ（B）", "32", 92., window, cx));
-        }
-        if !arp {
-            form = form.child(fields.field("timeout", "待ち時間（ms）", "1000", 120., window, cx));
-        }
-        if page == Page::Duplicate {
-            form = form.child(fields.field("rounds", "問い合わせ回数", "5", 126., window, cx));
-        }
-        let start = match page {
-            Page::Ping => "送信を開始",
-            Page::Ports => "確認を開始",
-            Page::Arp => "探索を開始",
-            _ => "調査を開始",
-        };
-        let columns: &'static [(&str, f32)] = match page {
+        let numbers: &[_] = match page {
             Page::Ping => &[
-                ("IPアドレス", 1.),
-                ("番号", 0.5),
-                ("応答", 2.),
-                ("時間（ms）", 1.),
-                ("TTL", 0.6),
+                ("count", "送信回数", "4"),
+                ("interval", "間隔（ms）", "1000"),
+                ("timeout", "待ち時間（ms）", "1000"),
+                ("size", "サイズ（バイト）", "32"),
             ],
             Page::Ports => &[
-                ("IPアドレス", 1.),
-                ("ポート", 0.6),
-                ("状態", 1.),
-                ("時間（ms）", 1.),
-                ("理由", 2.),
+                ("ports", "ポート", "80, 443"),
+                ("timeout", "待ち時間（ms）", "1000"),
             ],
-            _ => &[
-                ("IPアドレス", 1.),
-                ("MACアドレス", 2.),
-                ("メーカー", 2.),
-                ("応答回数", 1.),
-            ],
+            Page::Duplicate => &[("rounds", "問い合わせ回数", "5")],
+            _ => &[],
         };
-        let rows = Rc::new(state.rows.values().cloned().collect::<Vec<_>>());
-        let progress = if state.total > 0 {
-            format!("{} / {} 件  {}", state.received, state.total, state.method)
+        for (key, label, default) in numbers {
+            let width = if *key == "ports" {
+                WIDTH_FIELD_MD
+            } else {
+                WIDTH_FIELD_SM
+            };
+            inputs = inputs.child(fields.field(key, label, default, width, window, cx));
+        }
+        let (start, empty) = match page {
+            Page::Ping => (
+                "送信を開始",
+                "宛先を入れて送信すると、宛先ごとの応答時間が並びます",
+            ),
+            Page::Ports => (
+                "確認を開始",
+                "宛先とポートを入れて確認すると、開いているポートがわかります",
+            ),
+            Page::Arp => (
+                "探索を開始",
+                "探索すると、同じネットワークで応答した機器が並びます",
+            ),
+            _ => (
+                "調査を開始",
+                "調査すると、2台以上が使っているIPアドレスが並びます",
+            ),
+        };
+        let columns = match page {
+            Page::Ping => PING,
+            Page::Ports => PORTS,
+            _ => OWNERS,
+        };
+        let own = state.own;
+        let name = |ip: &Ipv4Addr| match names.get(ip) {
+            Some((name, _)) => name.clone(),
+            None if own == Some(*ip) => "このPC".into(),
+            None => SharedString::default(),
+        };
+        let (ips, rows): (Vec<_>, Vec<_>) = if page == Page::Ping {
+            state
+                .pings
+                .iter()
+                .map(|(ip, replies)| (*ip, ping_row(*ip, name(ip), replies, state.rounds)))
+                .unzip()
         } else {
-            format!("{} 件  {}", state.rows.len(), state.method)
+            state
+                .rows
+                .iter()
+                .filter(|(_, row)| {
+                    page != Page::Ports || !state.open_only || row[2].text == "開いている"
+                })
+                .map(|((ip, _), row)| {
+                    let mut row = row.clone();
+                    if arp {
+                        let mac = row[1].text.clone();
+                        row.insert(
+                            2,
+                            compare(
+                                names.get(ip).map(|d| &d.1),
+                                &mac,
+                                (own == Some(*ip)).then_some(&state.own_mac),
+                            ),
+                        );
+                    } else if !names.contains_key(ip) && row[2].tone == Tone::Bad {
+                        // 範囲を調べたときの、台帳にない空きアドレスは異常ではない
+                        row[2].tone = Tone::Muted;
+                    }
+                    row.insert(1, name(ip).into());
+                    (*ip, row)
+                })
+                .unzip()
         };
+        let rows = Rc::new(rows);
+        let targets = ui::grouped(state.targets);
+        let progress = match page {
+            _ if state.targets == 0 => String::new(),
+            Page::Ping => {
+                let answered = state
+                    .pings
+                    .values()
+                    .filter(|replies| replies.iter().any(|r| matches!(r, Reply::Ok { .. })))
+                    .count();
+                let sent = state.pings.values().map(Vec::len).sum::<usize>();
+                format!(
+                    "応答した宛先 {} / {targets}件　送信 {} / {}回",
+                    ui::grouped(answered),
+                    ui::grouped(sent),
+                    ui::grouped(state.targets * state.rounds)
+                )
+            }
+            Page::Ports => {
+                let open = state
+                    .rows
+                    .values()
+                    .filter(|row| row[2].text == "開いている");
+                format!(
+                    "開いている {}件　確認済み {} / {}件",
+                    ui::grouped(open.count()),
+                    ui::grouped(state.rows.len()),
+                    ui::grouped(state.targets * state.rounds)
+                )
+            }
+            Page::Arp => format!(
+                "応答した機器 {}件　確認済み {} / {targets}件",
+                ui::grouped(rows.len()),
+                ui::grouped(state.received)
+            ),
+            _ => format!(
+                "重複 {}件　{targets}件の宛先を {} / {}回 確認済み",
+                ui::grouped(ips.iter().collect::<BTreeSet<_>>().len()),
+                state.received / state.targets,
+                state.rounds
+            ),
+        };
+        let progress = match state.method {
+            "" => progress,
+            method => format!("{progress}　{method}"),
+        };
+        let empty = match (page, running) {
+            (_, true) => "調べています",
+            (Page::Ports, _) if !state.rows.is_empty() && state.finished => {
+                "開いているポートはありません"
+            }
+            (Page::Ports, _) if !state.rows.is_empty() => {
+                "途中で止めました。止めるまでに開いているポートは見つかっていません"
+            }
+            (Page::Duplicate | Page::Arp, _) if state.targets > 0 && !state.finished => {
+                "途中で止めました。止めるまでに見つかったものはありません"
+            }
+            (Page::Duplicate, _) if state.finished => {
+                "調べた範囲に、重複しているIPアドレスは見つかりませんでした"
+            }
+            (Page::Arp, _) if state.finished => "調べた範囲に、応答した機器はありません",
+            _ => empty,
+        };
+        let open_only = state.open_only;
         let export = rows.clone();
-        let arp_ips = state.rows.keys().map(|(ip, _)| *ip).collect::<Vec<_>>();
-        let registration = state.registration.clone();
-        let selection = (page == Page::Arp).then(|| {
-            ui::row_callback(cx, move |view, index, _, cx| {
-                let state = view.network.scans.entry(page).or_default();
-                let ip = arp_ips[index];
-                state.registration = state
-                    .owners
-                    .get(&ip)
-                    .filter(|owners| owners.len() == 1)
-                    .map(|owners| (ip, owners[0].clone()));
-                cx.notify();
-            })
+        let selected = state
+            .selected
+            .filter(|_| page != Page::Ports)
+            .filter(|ip| ips.contains(ip));
+        let row = selected.and_then(|selected| ips.iter().position(|ip| *ip == selected));
+        let select = ui::row_callback(cx, move |view, index, _, cx| {
+            view.network.scans.entry(page).or_default().selected = Some(ips[index]);
+            cx.notify();
         });
-        form = form
+        let detail = selected.map(|ip| self.scan_detail(page, ip, name(&ip), cx));
+        let form = ui::bar()
+            .child(ui::on_enter(inputs, cx, move |view, window, cx| {
+                view.start_scan(page, window, cx)
+            }))
             .child(ui::primary("scan-start", start).disabled(running).on_click(
                 cx.listener(move |view, _, window, cx| view.start_scan(page, window, cx)),
             ))
@@ -199,22 +608,31 @@ impl NetKit {
                 ui::control("scan-export", "CSVに保存")
                     .disabled(export.is_empty())
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        let csv = std::iter::once(columns.iter().map(|c| c.0.to_owned()).collect())
-                            .chain(
-                                export
-                                    .iter()
-                                    .map(|row| row.iter().map(ToString::to_string).collect()),
-                            )
-                            .collect();
+                        let csv =
+                            std::iter::once(columns.iter().map(|c| c.name.to_owned()).collect())
+                                .chain(
+                                    export
+                                        .iter()
+                                        .map(|row| row.iter().map(ToString::to_string).collect()),
+                                )
+                                .collect();
                         view.save_csv(page, "調査結果.csv", csv, window, cx);
                     })),
             );
-        if let Some((ip, owner)) = registration {
-            let label = format!("{ip} を台帳に登録");
-            form = form.child(ui::primary("arp-register", label).on_click(
-                cx.listener(move |view, _, window, cx| view.register_arp(ip, &owner, window, cx)),
-            ));
+        let id = match page {
+            Page::Ping => "ping-results",
+            Page::Ports => "port-results",
+            Page::Arp => "arp-results",
+            _ => "duplicate-results",
+        };
+        let mut table = ui::table(id, columns, rows)
+            .selected(row)
+            .pane(detail.is_some())
+            .empty(empty);
+        if page != Page::Ports {
+            table = table.click(select);
         }
+        let table = table.render(window, cx);
         div()
             .flex()
             .flex_col()
@@ -222,38 +640,163 @@ impl NetKit {
             .min_h_0()
             .gap_3()
             .child(form)
-            .child(progress)
-            .child(ui::table("scan-results", columns, rows, selection, cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .h(px(HEIGHT_CONTROL))
+                    .when(page == Page::Ports, |line| {
+                        line.child(ui::choice(
+                            "port-view",
+                            &[(false, "すべて"), (true, "開いているポートだけ")],
+                            open_only,
+                            true,
+                            cx,
+                            |view, open, _, _| {
+                                view.network.scans.entry(Page::Ports).or_default().open_only = open
+                            },
+                        ))
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(progress),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(table)
+                    .children(detail),
+            )
     }
 
-    fn start_scan(&mut self, page: Page, window: &Window, cx: &mut Context<Self>) {
+    /// 選んだ宛先の、1回ごとの応答か、応答した機器
+    fn scan_detail(
+        &self,
+        page: Page,
+        ip: Ipv4Addr,
+        name: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let state = &self.network.scans[&page];
+        let address = ip.to_string();
+        let device = self.devices.ledger.devices.iter().find(|d| d.ip == address);
+        let known = device.is_some();
+        let mut pane = ui::pane("scan-detail", ip.to_string(), cx);
+        pane = pane.child(if !name.is_empty() {
+            ui::fact("機器名", name, cx)
+        } else {
+            ui::fact("機器名", ui::toned("台帳にありません", Tone::Muted), cx)
+        });
+        if let Some(replies) = state.pings.get(&ip).filter(|_| page == Page::Ping) {
+            pane = pane.children(replies.iter().enumerate().map(|(index, reply)| {
+                // 一覧と同じく、台帳にない空きアドレスの応答なしは異常ではない
+                let failed = if known || replies.iter().any(|r| matches!(r, Reply::Ok { .. })) {
+                    Tone::Bad
+                } else {
+                    Tone::Muted
+                };
+                let value = match reply {
+                    Reply::Ok { rtt, ttl } => format!("{} ms　TTL {ttl}", format_ms(*rtt)).into(),
+                    Reply::Unreachable { from: Some(from) } => {
+                        ui::toned(format!("到達不能（{from} から通知）"), failed)
+                    }
+                    reply => ui::toned(reply_text(reply), failed),
+                };
+                ui::fact(format!("{}回目", index + 1), value, cx)
+            }));
+        }
+        let owners = state.owners.get(&ip).cloned().unwrap_or_default();
+        if let Some(device) = device.filter(|_| page != Page::Ping) {
+            pane = pane.child(ui::fact(
+                "台帳のMACアドレス",
+                if device.mac.is_empty() {
+                    ui::toned("未登録", Tone::Muted)
+                } else {
+                    device.mac.clone().into()
+                },
+                cx,
+            ));
+        }
+        pane = pane.children(owners.iter().map(|owner| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(ui::fact("応答したMACアドレス", owner.mac.clone(), cx))
+                .child(ui::fact(
+                    "台帳との照合",
+                    compare(
+                        device.map(|d| &d.mac),
+                        &owner.mac,
+                        (state.own == Some(ip)).then_some(&state.own_mac),
+                    ),
+                    cx,
+                ))
+                .child(ui::fact("メーカー", owner.vendor.unwrap_or("不明"), cx))
+                .child(ui::fact("応答回数", format!("{}回", owner.count), cx))
+        }));
+        let owner = owners.first().filter(|_| owners.len() == 1).cloned();
+        pane.child(
+            ui::bar()
+                .when_some(owner, |bar, owner| {
+                    let label = if known {
+                        "台帳を更新"
+                    } else {
+                        "台帳に追加"
+                    };
+                    bar.child(ui::primary("arp-register", label).on_click(cx.listener(
+                        move |view, _, window, cx| view.register_arp(ip, &owner, window, cx),
+                    )))
+                })
+                .child(
+                    ui::control("close-scan-detail", "閉じる").on_click(cx.listener(
+                        move |view, _, window, cx| {
+                            view.network.scans.entry(page).or_default().selected = None;
+                            ui::focus_table(window, cx);
+                            cx.notify();
+                        },
+                    )),
+                ),
+        )
+    }
+
+    fn start_scan(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.benchmark {
             return;
         }
         let spec = (|| {
             let fields = &self.network.scans[&page].fields;
             let nic = self.nic_required()?;
-            let targets = addr::parse_targets(&normalized(&fields.get("targets", cx)))?;
+            let targets = addr::parse_targets(&normalized(&fields.get("targets", cx)))
+                .map_err(|error| fields.wrong("targets", error.message))?;
             match page {
                 Page::Ping => Ok(Scan::Ping(scan::PingSpec {
                     targets,
                     nic,
-                    count: fields.number("count", "送信回数", cx)?,
-                    interval_ms: fields.number("interval", "送信間隔", cx)?,
-                    timeout_ms: fields.number("timeout", "待ち時間", cx)?,
-                    size: fields.number("size", "サイズ", cx)?,
+                    count: fields.number("count", "送信回数", 1..=1000, "回", cx)?,
+                    interval_ms: fields.number("interval", "間隔", 0..=60_000, " ms", cx)?,
+                    timeout_ms: fields.number("timeout", "待ち時間", 50..=60_000, " ms", cx)?,
+                    size: fields.number("size", "サイズ", 0..=1472, "バイト", cx)?,
                 })),
                 Page::Ports => Ok(Scan::Ports(scan::PortSpec {
                     targets,
                     nic,
-                    ports: addr::parse_ports(&normalized(&fields.get("ports", cx)))?,
-                    timeout_ms: fields.number("timeout", "待ち時間", cx)?,
+                    ports: addr::parse_ports(&normalized(&fields.get("ports", cx)))
+                        .map_err(|error| fields.wrong("ports", error.message))?,
+                    timeout_ms: fields.number("timeout", "待ち時間", 50..=60_000, " ms", cx)?,
                 })),
                 _ => Ok(Scan::Arp(scan::ArpSpec {
                     targets,
                     nic,
                     rounds: if page == Page::Duplicate {
-                        fields.number("rounds", "問い合わせ回数", cx)?
+                        fields.number("rounds", "問い合わせ回数", 1..=100, "回", cx)?
                     } else {
                         1
                     },
@@ -262,8 +805,19 @@ impl NetKit {
         })();
         let spec = match spec {
             Ok(spec) => spec,
-            Err(error) => return self.error(page, error, cx),
+            Err(error) => {
+                self.network.scans[&page].fields.focus_wrong(window, cx);
+                return self.error(page, error, cx);
+            }
         };
+        let (targets, rounds) = match &spec {
+            Scan::Ping(spec) => (spec.targets.len(), spec.count),
+            Scan::Ports(spec) => (spec.targets.len(), spec.ports.len() as u32),
+            Scan::Arp(spec) => (spec.targets.len(), spec.rounds),
+        };
+        let own_mac = (self.nics.iter())
+            .find(|nic| Some(&nic.guid) == self.nic.as_ref())
+            .map_or(String::new(), |nic| nic.mac.clone());
         let stop = CancellationToken::new();
         let state = self
             .network
@@ -276,9 +830,14 @@ impl NetKit {
         state.stop = Some(stop.clone());
         state.rows.clear();
         state.owners.clear();
-        state.registration = None;
+        state.pings.clear();
+        state.selected = None;
+        state.own = None;
+        state.own_mac = own_mac;
+        state.targets = targets as u32;
+        state.rounds = rounds;
+        state.finished = false;
         state.received = 0;
-        state.total = 0;
         state.method = "";
         self.status(page, "調査中", false, cx);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -320,11 +879,13 @@ impl NetKit {
                 .await
                 .unwrap_or_else(|_| Err(Error::new("internal", "調査が途中で止まりました")));
             let _ = this.update_in(cx, |view, _, cx| {
-                view.network
+                let state = view
+                    .network
                     .scans
                     .get_mut(&page)
-                    .expect("実行中の画面がある")
-                    .stop = None;
+                    .expect("実行中の画面がある");
+                state.stop = None;
+                state.finished = result.is_ok() && !stop.is_cancelled();
                 match result {
                     Ok(()) => view.status(
                         page,
@@ -344,297 +905,465 @@ impl NetKit {
     }
 
     pub fn monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let states = self.backend.monitor.states();
-        let net = &mut self.network;
-        let selected = net.selected_watch;
-        let rows = states
-            .iter()
-            .map(|state| {
-                let rtt = state
-                    .last
-                    .and_then(|last| last.rtt)
-                    .map_or("—".into(), |rtt| format!("{:.2}", rtt as f64 / 1000.));
-                let status = match state.state {
-                    "up" => "応答あり",
-                    "down" => "通信断",
-                    "stopped" => "停止",
-                    _ => "応答待ち",
-                };
-                ui::cells([
-                    state.watch.name.clone(),
-                    state.watch.host.to_string(),
-                    status.into(),
-                    rtt,
-                    state.reason.clone().unwrap_or_default(),
-                ])
+        let mut states = self.network.states.clone();
+        // 止まっている機器を先に見せる
+        states.sort_by_key(|state| (state.state != "down", state.watch.id));
+        let count = |kind: &str| states.iter().filter(|s| s.state == kind).count();
+        let (down, up, stopped) = (count("down"), count("up"), count("stopped"));
+        let show_history = self.network.history;
+        let summary = div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .h(px(HEIGHT_CONTROL))
+            .child(if down > 0 {
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(cx.theme().danger)
+                    .child(format!("通信断 {down}件"))
+            } else {
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("通信断 0件")
             })
-            .collect::<Vec<_>>();
-        let edit = net.editing_watch;
-        let show_history = net.history;
-        let mut view = div().flex_1().min_h_0().flex().flex_col().gap_3().child(
-            ui::bar()
-                .child(ui::primary("watch-new", "監視を追加").on_click(cx.listener(
-                    |app, _, window, cx| {
-                        app.edit_watch(None, window, cx);
-                    },
-                )))
-                .child(
-                    ui::control(
-                        "watch-history",
-                        if show_history {
-                            "監視一覧"
-                        } else {
-                            "通信断の記録"
-                        },
-                    )
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.network.history = !app.network.history;
-                        app.load_watch_history(window, cx);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    ui::control("watch-export", "記録をCSVに保存").on_click(cx.listener(
-                        |app, _, window, cx| {
-                            let store = app.backend.store.clone();
-                            app.save_file(
-                                Page::Monitor,
-                                "通信断記録.csv",
-                                window,
-                                cx,
-                                move |path| {
-                                    let mut rows = vec![
-                                        "機器名,IPアドレス,通信断,復旧,理由"
-                                            .split(',')
-                                            .map(str::to_owned)
-                                            .collect(),
-                                    ];
-                                    rows.extend(
-                                        store.outages(0, now_ms())?.iter().map(outage_values),
-                                    );
-                                    std::fs::write(&path, netkit_core::csvio::write(&rows)?)?;
-                                    Ok(format!("{} に保存しました", path.display()))
-                                },
-                            );
-                        },
-                    )),
-                ),
-        );
-        if edit {
-            let net = &mut self.network;
-            let fields = &mut net.watch;
-            let enabled = net.watch_enabled;
-            view = view.child(
-                ui::bar()
-                    .child(fields.field("name", "名前", "", 156., window, cx))
-                    .child(fields.field("host", "IPアドレス", "", 132., window, cx))
-                    .child(fields.field("method", "方法（ping / tcp）", "ping", 130., window, cx))
-                    .child(fields.field("port", "TCPポート", "0", 92., window, cx))
-                    .child(fields.field("interval", "間隔（ms）", "1000", 100., window, cx))
-                    .child(fields.field("timeout", "待ち時間（ms）", "1000", 120., window, cx))
-                    .child(fields.field("fails", "通信断の判定回数", "3", 132., window, cx))
-                    .child(
-                        ui::control(
-                            "watch-enabled",
-                            if enabled {
-                                "監視する"
-                            } else {
-                                "監視を停止"
-                            },
-                        )
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.network.watch_enabled = !app.network.watch_enabled;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        ui::primary("watch-save", "監視を保存")
-                            .on_click(cx.listener(|app, _, window, cx| app.save_watch(window, cx))),
-                    )
-                    .child(ui::control("watch-cancel", "閉じる").on_click(cx.listener(
-                        |app, _, _, cx| {
-                            app.network.editing_watch = false;
-                            cx.notify();
-                        },
-                    )))
-                    .when(selected.is_some(), |bar| {
-                        bar.child(ui::control("watch-remove", "監視を削除").on_click(
-                            cx.listener(|app, _, window, cx| app.remove_watch(window, cx)),
-                        ))
-                    }),
+            .child(format!("応答あり {up}件"))
+            .child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("停止 {stopped}件")),
             );
-        }
-        if show_history {
-            view.child(ui::table(
-                "outages",
-                &[
-                    ("機器名", 2.),
-                    ("IPアドレス", 1.),
-                    ("通信断", 1.),
-                    ("復旧", 1.),
-                    ("理由", 2.),
-                ],
-                Rc::new(
-                    self.network
-                        .outages
-                        .iter()
-                        .map(|row| ui::cells(outage_values(row)))
-                        .collect(),
-                ),
-                None,
+        let bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(ui::choice(
+                "watch-view",
+                &[(false, "監視一覧"), (true, "通信断の記録")],
+                show_history,
+                true,
                 cx,
+                |app, history, window, cx| {
+                    app.network.history = history;
+                    app.keep_watch_draft(cx);
+                    app.network.close_watch();
+                    app.load_watch_history(window, cx);
+                },
             ))
+            .child(summary)
+            .child(div().flex_1())
+            .child(
+                ui::control("watch-export", "記録をCSVに保存").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        let store = app.backend.store.clone();
+                        app.save_file(
+                            Page::Monitor,
+                            "通信断記録.csv",
+                            window,
+                            cx,
+                            move |path| {
+                                let mut rows =
+                                    vec![OUTAGES.iter().map(|col| col.name.to_owned()).collect()];
+                                rows.extend(store.outages(0, now_ms())?.iter().map(|row| {
+                                    outage_cells(row).iter().map(ToString::to_string).collect()
+                                }));
+                                std::fs::write(&path, netkit_core::csvio::write(&rows)?)?;
+                                Ok(format!("{} に保存しました", path.display()))
+                            },
+                        );
+                    },
+                )),
+            )
+            .child(ui::primary("watch-new", "監視を追加").on_click(cx.listener(
+                |app, _, window, cx| {
+                    app.network.history = false;
+                    app.edit_watch(None, window, cx);
+                },
+            )));
+        let open = self.network.editing_watch && !show_history;
+        let table = if show_history {
+            let rows = self.network.outages.iter().map(outage_cells).collect();
+            ui::table("outages", OUTAGES, Rc::new(rows))
+                .empty("通信断の記録はありません")
+                .render(window, cx)
         } else {
+            let selected = self.network.selected_watch;
+            let row = states.iter().position(|s| Some(s.watch.id) == selected);
+            let rows = states.iter().map(watch_cells).collect();
             let click = ui::row_callback(cx, move |app, index, window, cx| {
                 app.edit_watch(Some(states[index].watch.clone()), window, cx);
                 app.load_watch_history(window, cx);
             });
-            view.child(ui::table(
-                "watches",
-                &[
-                    ("機器名", 2.),
-                    ("IPアドレス", 1.2),
-                    ("状態", 1.),
-                    ("応答（ms）", 1.),
-                    ("理由", 2.),
-                ],
-                Rc::new(rows),
-                Some(click),
-                cx,
-            ))
-            .when(!self.network.buckets.is_empty(), |view| {
-                let max = self
-                    .network
-                    .buckets
-                    .iter()
-                    .filter_map(|bucket| bucket.avg)
-                    .fold(1.0_f64, f64::max);
-                let up = cx.theme().accent_foreground;
-                let down = cx.theme().danger;
-                view.child(
-                    div().child("直近1時間の応答時間").child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .w_full()
-                            .gap_1()
-                            .h(px(72.))
-                            .children(self.network.buckets.iter().map(|bucket| {
-                                let height = bucket
-                                    .avg
-                                    .map_or(5., |time| (64. * time / max).max(2.) as f32);
-                                div()
-                                    .flex_1()
-                                    .bg(if bucket.ok == 0 { down } else { up })
-                                    .h(px(height))
-                            })),
-                    ),
-                )
-            })
-        }
+            ui::table("watches", WATCHES, Rc::new(rows))
+                .click(click)
+                .selected(row)
+                .pane(open)
+                .empty("監視する機器を追加すると、通信が切れた時刻と復旧した時刻を記録します")
+                .render(window, cx)
+        };
+        let pane = open.then(|| self.watch_pane(window, cx));
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(bar)
+            .child(div().flex().flex_1().min_h_0().child(table).children(pane))
     }
 
-    fn edit_watch(&mut self, watch: Option<Watch>, window: &mut Window, cx: &mut Context<Self>) {
+    fn watch_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        const HALF: f32 = (FULL - SPACING_2) / 2.;
+        const FULL: f32 = ui::PANE_BODY;
         let net = &mut self.network;
-        net.selected_watch = watch.as_ref().map(|item| item.id);
-        net.watch_enabled = watch.as_ref().is_none_or(|item| item.enabled);
+        let existing = net.selected_watch.is_some();
+        let (enabled, tcp, saving) = (net.watch_enabled, net.watch_tcp, net.saving_watch);
+        let state = net
+            .states
+            .iter()
+            .find(|state| Some(state.watch.id) == net.selected_watch)
+            .map(watch_cells);
+        let fields = &mut net.watch;
+        let inputs = ui::bar()
+            .child(fields.field("name", "機器名", "", FULL, window, cx))
+            .child(fields.field("host", "IPアドレス", "", FULL, window, cx))
+            .child(
+                ui::labeled(
+                    "確かめ方",
+                    ui::choice(
+                        "watch-method",
+                        &[(false, "Ping"), (true, "TCP接続")],
+                        tcp,
+                        true,
+                        cx,
+                        |app, tcp, _, _| app.network.watch_tcp = tcp,
+                    ),
+                )
+                .w(px(HALF)),
+            )
+            .child(fields.field_if("port", "TCPポート", "", HALF, tcp, window, cx))
+            .child(fields.field("interval", "間隔（ms）", "1000", HALF, window, cx))
+            .child(fields.field("timeout", "待ち時間（ms）", "1000", HALF, window, cx))
+            .child(fields.field(
+                "fails",
+                "続けて失敗したら通信断とする回数",
+                "3",
+                FULL,
+                window,
+                cx,
+            ));
+        ui::pane(
+            "watch-pane",
+            if existing {
+                "監視の詳細"
+            } else {
+                "監視を追加"
+            },
+            cx,
+        )
+        .when_some(state, |pane, cells| {
+            let text = [&cells[0], &cells[4], &cells[3]]
+                .into_iter()
+                .map(|cell| cell.text.as_ref())
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("　");
+            pane.child(ui::fact("状態", ui::toned(text, cells[0].tone), cx))
+                .child(self.response_chart(cx))
+        })
+        .child(ui::on_enter(inputs, cx, |app, window, cx| {
+            app.save_watch(window, cx)
+        }))
+        .child(
+            Switch::new("watch-enabled")
+                .label("監視する")
+                .checked(enabled)
+                .on_click(cx.listener(|app, on, _, cx| {
+                    app.network.watch_enabled = *on;
+                    cx.notify();
+                })),
+        )
+        .child(
+            ui::bar()
+                .child(
+                    ui::primary("watch-save", "保存")
+                        .disabled(saving)
+                        .on_click(cx.listener(|app, _, window, cx| app.save_watch(window, cx))),
+                )
+                .child(ui::control("watch-cancel", "閉じる").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.network.discard_watch();
+                        app.clear_status(Page::Monitor, cx);
+                        ui::focus_table(window, cx);
+                        cx.notify();
+                    },
+                )))
+                .when(existing, |bar| {
+                    bar.child(
+                        ui::control("watch-remove", "削除")
+                            .disabled(saving)
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.remove_watch(window, cx)),
+                            ),
+                    )
+                }),
+        )
+    }
+
+    /// 直近1時間の、1分ごとの応答時間
+    fn response_chart(&self, cx: &App) -> Div {
+        const HEIGHT: f32 = 2. * HEIGHT_ROW;
+        let buckets = &self.network.buckets;
+        let now = now();
+        let max = buckets
+            .iter()
+            .filter_map(|bucket| bucket.avg)
+            .fold(1.0_f64, f64::max);
+        let muted = cx.theme().muted_foreground;
+        let (up, down) = (cx.theme().ring, cx.theme().danger);
+        let lost = buckets.iter().filter(|b| b.ok == 0).count();
+        let caption = if buckets.is_empty() {
+            "記録はまだありません".to_owned()
+        } else if lost > 0 {
+            format!("最大 {:.2} ms　応答なし {lost}分", max / 1000.)
+        } else {
+            format!("最大 {:.2} ms", max / 1000.)
+        };
+        // ui-original: 棒の下端の赤い印で応答のない1分を示し、応答時間の変化と同じ時間軸で見比べられるようにする。
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child("応答時間")
+                    .child(div().text_color(muted).child(caption)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .w_full()
+                    .h(px(HEIGHT))
+                    .border_b_1()
+                    .border_color(cx.theme().input)
+                    .children((0..60).map(|minute| {
+                        // 記録のない1分は空けて、時刻の位置をずらさない
+                        let from = now / 60_000 - 59 + minute;
+                        let Some(bucket) = buckets.iter().find(|b| b.at / 60_000 == from) else {
+                            return div().flex_1();
+                        };
+                        let height = bucket.avg.map_or(SPACING_2, |time| {
+                            (f64::from(HEIGHT) * time / max).max(2.) as f32
+                        });
+                        div()
+                            .flex_1()
+                            .border_r_1()
+                            .border_color(cx.theme().background)
+                            .bg(if bucket.ok == 0 { down } else { up })
+                            .h(px(height))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_color(muted)
+                    .child("1時間前")
+                    .child("今"),
+            )
+    }
+
+    pub fn edit_watch(
+        &mut self,
+        watch: Option<Watch>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_status(Page::Monitor, cx);
+        let kept = self.network.editing_watch && self.keep_watch_draft(cx);
+        let net = &mut self.network;
+        let id = watch.as_ref().map(|item| item.id);
+        let draft = net.watch_drafts.remove(&id.unwrap_or_default());
+        let message = if draft.is_some() {
+            "保存していない書きかけの内容です。Esc で捨てて、保存した内容に戻せます"
+        } else if kept {
+            "前の行の書きかけを残しました。その行を開くと、続きから入力できます"
+        } else {
+            ""
+        };
+        let form = draft.unwrap_or_else(|| WatchForm::of(watch.as_ref()));
+        net.selected_watch = id;
+        net.watch_enabled = form.enabled;
+        net.watch_tcp = form.tcp;
         net.editing_watch = true;
         net.buckets.clear();
-        let values = match watch {
-            Some(w) => [
-                w.name,
-                w.host.to_string(),
-                w.method,
-                w.port.to_string(),
-                w.interval_ms.to_string(),
-                w.timeout_ms.to_string(),
-                w.fails.to_string(),
-            ],
-            None => [
-                "".into(),
-                "".into(),
-                "ping".into(),
-                "0".into(),
-                "1000".into(),
-                "1000".into(),
-                "3".into(),
-            ],
-        };
-        for (key, value) in [
-            "name", "host", "method", "port", "interval", "timeout", "fails",
-        ]
-        .into_iter()
-        .zip(values)
-        {
-            net.watch.set(key, value, window, cx);
+        net.watch.put(WATCH_KEYS, form.values, window, cx);
+        net.watch.focus("name", window, cx);
+        if !message.is_empty() {
+            self.status(Page::Monitor, message, false, cx);
         }
         cx.notify();
     }
 
-    fn save_watch(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// 保存していない入力があれば、行ごとに残す
+    fn keep_watch_draft(&mut self, cx: &App) -> bool {
+        if !self.network.editing_watch {
+            return false;
+        }
+        let id = self.network.selected_watch.unwrap_or_default();
+        let saved = WatchForm::of(self.watch_of(id).as_ref());
+        let net = &mut self.network;
+        let form = WatchForm {
+            values: net.watch.values(WATCH_KEYS, cx),
+            tcp: net.watch_tcp,
+            enabled: net.watch_enabled,
+        };
+        let changed = form != saved;
+        if changed {
+            net.watch_drafts.insert(id, form);
+        }
+        changed
+    }
+
+    fn save_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.benchmark {
             return;
         }
+        let id = self.network.selected_watch.unwrap_or(0);
+        let before = self.watch_of(id);
         let input = &self.network.watch;
         let watch = (|| {
-            let method = input.get("method", cx).trim().to_ascii_lowercase();
-            if method != "ping" && method != "tcp" {
-                return Err(Error::invalid("方法は ping または tcp を入力してください"));
-            }
+            let tcp = self.network.watch_tcp;
+            let host: Ipv4Addr = input.ip("host", "IPアドレス", cx)?;
+            let name = input.get("name", cx).trim().to_owned();
             Ok(Watch {
-                id: self.network.selected_watch.unwrap_or(0),
-                name: input.get("name", cx).trim().into(),
-                host: input.number("host", "IPアドレス", cx)?,
-                method,
-                port: input.number("port", "TCPポート", cx)?,
-                nic: self.nic_required()?,
-                interval_ms: input.number("interval", "間隔", cx)?,
-                timeout_ms: input.number("timeout", "待ち時間", cx)?,
-                fails: input.number("fails", "判定回数", cx)?,
+                id,
+                name: if name.is_empty() {
+                    host.to_string()
+                } else {
+                    name
+                },
+                host,
+                method: if tcp { "tcp" } else { "ping" }.into(),
+                port: if tcp {
+                    input.number("port", "TCPポート", 1..=65_535, "", cx)?
+                } else {
+                    0
+                },
+                nic: match &before {
+                    Some(watch) => watch.nic.clone(),
+                    None => self.nic_required()?,
+                },
+                interval_ms: input.number("interval", "間隔", 500..=3_600_000, " ms", cx)?,
+                timeout_ms: input.number("timeout", "待ち時間", 100..=60_000, " ms", cx)?,
+                fails: input.number("fails", "通信断とする回数", 1..=100, "回", cx)?,
                 enabled: self.network.watch_enabled,
             })
         })();
-        let watch = match watch {
-            Ok(watch) => watch,
-            Err(error) => return self.error(Page::Monitor, error, cx),
-        };
-        let monitor = self.backend.monitor.clone();
-        self.background_async(
-            Page::Monitor,
-            window,
-            cx,
-            async move { monitor.save(vec![watch]) },
-            |app, result, _, cx| match result {
-                Ok(_) => {
-                    app.network.editing_watch = false;
-                    app.status(Page::Monitor, "監視を保存しました", false, cx);
-                }
-                Err(error) => app.error(Page::Monitor, error, cx),
-            },
-        );
+        match watch {
+            Ok(watch) => self.put_watch(id, Some(watch), None, window, cx),
+            Err(error) => {
+                self.network.watch.focus_wrong(window, cx);
+                self.error(Page::Monitor, error, cx);
+            }
+        }
     }
 
     fn remove_watch(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(id) = self.network.selected_watch else {
+        if let Some(id) = self.network.selected_watch {
+            self.put_watch(id, None, None, window, cx);
+        }
+    }
+
+    /// 監視の編集を1つ戻す、またはやり直す
+    pub fn step_watch(&mut self, back: bool, window: &Window, cx: &mut Context<Self>) {
+        if let Some((from, to)) = self.network.watch_steps.peek(back) {
+            let id = from.or(to.clone()).map_or(0, |watch| watch.id);
+            self.put_watch(id, to, Some(back), window, cx);
+        }
+    }
+
+    fn watch_of(&self, id: i64) -> Option<Watch> {
+        self.network
+            .states
+            .iter()
+            .find(|state| state.watch.id == id)
+            .map(|state| state.watch.clone())
+    }
+
+    /// 監視を next にする。next がなければ消す。step は、戻す操作かやり直す操作のとき
+    fn put_watch(
+        &mut self,
+        id: i64,
+        next: Option<Watch>,
+        step: Option<bool>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 保存が終わる前にもう一度押されても、同じ監視を2件作らない
+        if std::mem::replace(&mut self.network.saving_watch, true) {
             return;
-        };
+        }
+        let before = self.watch_of(id);
+        let known = self
+            .network
+            .states
+            .iter()
+            .map(|state| state.watch.id)
+            .collect::<Vec<_>>();
         let monitor = self.backend.monitor.clone();
+        let wanted = next.clone();
         self.background_async(
             Page::Monitor,
             window,
             cx,
-            async move { monitor.remove(&[id]) },
-            |app, result, _, cx| match result {
-                Ok(_) => {
-                    app.network.editing_watch = false;
-                    app.network.buckets.clear();
+            async move {
+                match wanted {
+                    Some(watch) => monitor.save(vec![watch]),
+                    None => monitor.remove(&[id]),
                 }
-                Err(error) => app.error(Page::Monitor, error, cx),
+            },
+            move |app, result, window, cx| {
+                app.network.saving_watch = false;
+                let states = match result {
+                    Ok(states) => states,
+                    Err(error) => return app.error(Page::Monitor, error, cx),
+                };
+                let next = next.map(|mut watch| {
+                    if watch.id == 0 {
+                        watch.id = states
+                            .iter()
+                            .map(|state| state.watch.id)
+                            .find(|id| !known.contains(id))
+                            .unwrap_or(0);
+                    }
+                    watch
+                });
+                let net = &mut app.network;
+                net.states = states;
+                net.discard_watch();
+                let message = match (&next, step) {
+                    (_, Some(true)) => "元に戻しました",
+                    (_, Some(false)) => "やり直しました",
+                    (Some(_), None) => "監視を保存しました",
+                    (None, None) => {
+                        "監視を削除しました。Ctrl+Z で設定を元に戻せます（応答時間の記録は戻りません）"
+                    }
+                };
+                match step {
+                    Some(back) => net.watch_steps.done(back),
+                    None => net.watch_steps.push((before, next)),
+                }
+                ui::focus_table(window, cx);
+                app.status(Page::Monitor, message, false, cx);
             },
         );
     }
 
-    fn load_watch_history(&self, window: &Window, cx: &Context<Self>) {
+    pub fn load_watch_history(&self, window: &Window, cx: &Context<Self>) {
         let store = self.backend.store.clone();
         let id = self.network.selected_watch;
         self.background(
@@ -661,75 +1390,149 @@ impl NetKit {
         );
     }
 
-    pub fn refresh_nics(&self, window: &Window, cx: &Context<Self>) {
+    /// announce は、読み直したことを知らせるか
+    pub fn refresh_nics(&self, announce: bool, window: &Window, cx: &Context<Self>) {
         self.background(
             Page::Nic,
             window,
             cx,
             os::nics,
-            |app, result, _, cx| match result {
-                Ok(list) => app.replace_nics(list),
+            move |app, result, window, cx| match result {
+                Ok(list) => {
+                    app.replace_nics(list);
+                    app.start_ip_form(window, cx);
+                    if announce {
+                        let message = format!("{} に読み込みました", local(now_ms(), "%H:%M:%S"));
+                        app.status(Page::Nic, message, false, cx);
+                    } else {
+                        app.clear_status(Page::Nic, cx);
+                    }
+                }
                 Err(error) => app.error(Page::Nic, error, cx),
             },
         );
     }
 
-    pub fn nic_screen(&self, cx: &mut Context<Self>) -> Div {
+    pub fn nic_screen(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let rows = self
             .nics
             .iter()
             .map(|n| {
-                ui::cells([
-                    n.name.clone(),
-                    n.description.clone(),
+                let address = nic_addresses(n)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(ui::toned("なし", Tone::Muted));
+                let errors = n.counters.in_errors + n.counters.out_errors;
+                vec![
+                    n.name.clone().into(),
                     if n.up {
                         "接続中".into()
                     } else {
-                        "切断".into()
+                        ui::toned("切断", Tone::Muted)
                     },
-                    n.addresses
-                        .iter()
-                        .map(|a| format!("{}/{}", a.ip, a.prefix))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    n.mac.clone(),
-                    format!("{:.0}", n.speed_in as f64 / 1_000_000.),
-                ])
+                    address,
+                    assignment(n).into(),
+                    ui::toned(
+                        ui::grouped(errors),
+                        if errors > 0 { Tone::Bad } else { Tone::Plain },
+                    ),
+                    if n.up {
+                        speed(n).into()
+                    } else {
+                        ui::toned("切断中", Tone::Muted)
+                    },
+                    n.description.clone().into(),
+                ]
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let open = self
+            .network
+            .open_nic
+            .as_ref()
+            .and_then(|guid| self.nics.iter().position(|n| &n.guid == guid));
         let guids = self.nics.iter().map(|n| n.guid.clone()).collect::<Vec<_>>();
         let select = ui::row_callback(cx, move |app, index, _, cx| {
-            app.nic = Some(guids[index].clone());
+            app.network.open_nic = Some(guids[index].clone());
             cx.notify();
         });
-        let details = self
-            .nics
-            .iter()
-            .find(|n| Some(&n.guid) == self.nic.as_ref())
-            .map(|n| {
-                let counters = &n.counters;
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().font_weight(FontWeight::BOLD).child(n.name.clone()))
-                    .child(format!(
-                        "MTU {}  /  受信 {} バイト  /  送信 {} バイト",
-                        n.mtu, counters.in_bytes, counters.out_bytes
-                    ))
-                    .child(format!(
-                        "エラー 受信 {}・送信 {}  /  破棄 受信 {}・送信 {}",
-                        counters.in_errors,
-                        counters.out_errors,
-                        counters.in_discards,
-                        counters.out_discards
-                    ))
-                    .child(format!(
-                        "ゲートウェイ {}  /  DNS {}",
-                        join_ips(&n.gateways),
-                        join_ips(&n.dns)
-                    ))
-            });
+        let details = open.map(|index| {
+            let n = &self.nics[index];
+            let c = &n.counters;
+            let list = |ips: &[Ipv4Addr]| {
+                if ips.is_empty() {
+                    ui::toned("なし", Tone::Muted)
+                } else {
+                    join_ips(ips).into()
+                }
+            };
+            let mut addresses = nic_addresses(n);
+            if addresses.is_empty() {
+                addresses.push(ui::toned("なし", Tone::Muted));
+            }
+            let lost = |count: u64| {
+                ui::toned(
+                    ui::grouped(count),
+                    if count > 0 { Tone::Bad } else { Tone::Plain },
+                )
+            };
+            let guid = n.guid.clone();
+            let used = Some(&n.guid) == self.nic.as_ref();
+            ui::pane("nic-detail", n.name.clone(), cx)
+                .child(n.description.clone())
+                .children(
+                    addresses
+                        .into_iter()
+                        .map(|address| ui::fact("IPアドレス", address, cx)),
+                )
+                .child(ui::fact("割り当て", assignment(n), cx))
+                .child(ui::fact("ゲートウェイ", list(&n.gateways), cx))
+                .child(ui::fact("DNS", list(&n.dns), cx))
+                .child(ui::fact("MACアドレス", n.mac.clone(), cx))
+                .child(ui::fact(
+                    "リンク速度",
+                    if n.up {
+                        speed(n).into()
+                    } else {
+                        ui::toned("切断中", Tone::Muted)
+                    },
+                    cx,
+                ))
+                .child(ui::fact("MTU", ui::grouped(n.mtu), cx))
+                .child(ui::fact("受信", bytes(c.in_bytes), cx))
+                .child(ui::fact("送信", bytes(c.out_bytes), cx))
+                .child(ui::fact("受信エラー", lost(c.in_errors), cx))
+                .child(ui::fact("送信エラー", lost(c.out_errors), cx))
+                .child(ui::fact("受信の破棄", lost(c.in_discards), cx))
+                .child(ui::fact("送信の破棄", lost(c.out_discards), cx))
+                .child(
+                    ui::bar()
+                        .child(
+                            ui::primary(
+                                "nic-use",
+                                if used {
+                                    "調査に使用中"
+                                } else {
+                                    "調査に使う"
+                                },
+                            )
+                            .disabled(used)
+                            .on_click(cx.listener(
+                                move |app, _, window, cx| {
+                                    app.nic = Some(guid.clone());
+                                    app.start_ip_form(window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(ui::control("nic-close", "閉じる").on_click(cx.listener(
+                            |app, _, window, cx| {
+                                app.network.open_nic = None;
+                                ui::focus_table(window, cx);
+                                cx.notify();
+                            },
+                        ))),
+                )
+        });
         div()
             .flex()
             .flex_col()
@@ -738,25 +1541,26 @@ impl NetKit {
             .min_h_0()
             .child(
                 ui::bar().child(
-                    ui::primary("refresh-nics", "NICを更新")
-                        .on_click(cx.listener(|app, _, window, cx| app.refresh_nics(window, cx))),
+                    ui::control("refresh-nics", "最新の状態を読み込む").on_click(
+                        cx.listener(|app, _, window, cx| app.refresh_nics(true, window, cx)),
+                    ),
                 ),
             )
-            .child(ui::table(
-                "nics",
-                &[
-                    ("NIC", 1.4),
-                    ("説明", 2.),
-                    ("状態", 0.7),
-                    ("IPアドレス", 1.3),
-                    ("MAC", 1.3),
-                    ("Mbps", 0.5),
-                ],
-                Rc::new(rows),
-                Some(select),
-                cx,
-            ))
-            .children(details)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        ui::table("nics", NICS, Rc::new(rows))
+                            .click(select)
+                            .selected(open)
+                            .pane(open.is_some())
+                            .empty("このPCにNICが見つかりません")
+                            .render(window, cx),
+                    )
+                    .children(details),
+            )
     }
 
     pub fn load_profiles(&self, window: &Window, cx: &Context<Self>) {
@@ -767,7 +1571,11 @@ impl NetKit {
             cx,
             move || Ok((store.profiles()?, store.ip_changes()?)),
             |app, result, _, cx| match result {
-                Ok((profiles, changes)) => {
+                #[cfg_attr(not(feature = "review"), allow(unused_mut))]
+                Ok((profiles, mut changes)) => {
+                    // 撮るたびに時刻が変わらないようにする
+                    #[cfg(feature = "review")]
+                    changes.iter_mut().for_each(|change| change.at = now());
                     app.network.profiles = profiles;
                     app.network.ip_changes = changes;
                 }
@@ -777,235 +1585,376 @@ impl NetKit {
     }
 
     pub fn ip_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        const FULL: f32 = ui::PANE_BODY;
         let current = self
             .nics
             .iter()
             .find(|n| Some(&n.guid) == self.nic.as_ref());
-        let summary = current.map_or("NIC がありません".to_owned(), |n| {
-            let addresses = n
-                .addresses
-                .iter()
-                .map(|a| format!("{}/{}", a.ip, a.prefix))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{}  ·  {}", n.name, addresses)
-        });
+        let current_config = current.and_then(|n| n.config.clone());
+        let title = |text: &str| current.map_or(text.to_owned(), |n| format!("{}の{text}", n.name));
+        let (title_now, title_next) = (title("現在の設定"), title("変更後の設定"));
+        let addresses = current
+            .map(|n| {
+                n.addresses
+                    .iter()
+                    .map(|a| format!("{}/{}", a.ip, a.prefix))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "IPアドレスなし".into());
+        let method = current.map_or("", assignment);
         let net = &mut self.network;
         let history = net.settings_history;
         let active_profile = net.active_profile;
         let applying = net.applying;
-        let profiles = net.profiles.clone();
-        let current_config = current.and_then(|n| n.config.clone());
+        let fixed = net.ip_fixed;
         let fields = &mut net.ip;
-        let form = ui::bar()
-            .child(fields.field("name", "設定名", "", 176., window, cx))
-            .child(fields.field("group", "設備", "", 124., window, cx))
-            .child(fields.field("mode", "方法（DHCP / 固定）", "DHCP", 134., window, cx))
-            .child(fields.field("addresses", "IPv4 / プレフィックス", "", 210., window, cx))
-            .child(fields.field("gateways", "ゲートウェイ", "", 145., window, cx))
-            .child(fields.field("dns", "DNS（空欄で自動取得）", "", 172., window, cx));
-        let can_apply = cfg!(windows) && current_config.is_some() && !applying;
-        let buttons = ui::bar()
+        let inputs = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(ui::labeled(
+                "割り当て",
+                ui::choice(
+                    "ip-mode",
+                    &[(false, "DHCP"), (true, "固定")],
+                    fixed,
+                    !applying,
+                    cx,
+                    |app, fixed, _, _| app.network.ip_fixed = fixed,
+                ),
+            ))
+            .child(fields.field_if(
+                "addresses",
+                "IPアドレス（例 192.168.1.10/24）",
+                "",
+                FULL,
+                fixed,
+                window,
+                cx,
+            ))
+            .child(fields.field_if("gateways", "ゲートウェイ", "", FULL, fixed, window, cx))
+            .child(fields.field(
+                "dns",
+                if fixed {
+                    "DNS"
+                } else {
+                    "DNS（空欄なら自動で取得）"
+                },
+                "",
+                FULL,
+                window,
+                cx,
+            ));
+        let register = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(fields.field("name", "設定名", "", FULL, window, cx))
+            .child(fields.field("group", "設備", "", FULL, window, cx));
+        let can_apply =
+            cfg!(any(windows, feature = "review")) && current_config.is_some() && !applying;
+        let pane = ui::pane("ip-pane", title_next, cx)
+            .child(ui::on_enter(inputs, cx, |app, window, cx| {
+                app.apply_ip(window, cx)
+            }))
             .child(
-                ui::control("ip-load", "現在の設定を読み込む")
-                    .disabled(current_config.is_none())
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if let Some(config) = &current_config {
-                            app.fill_config(config, window, cx);
-                        }
-                    })),
+                ui::bar()
+                    .child(
+                        ui::primary("ip-apply", "IP設定を適用")
+                            .disabled(!can_apply)
+                            .on_click(cx.listener(|app, _, window, cx| app.apply_ip(window, cx))),
+                    )
+                    .child(
+                        ui::control("ip-load", "現在の設定を写す")
+                            .disabled(current_config.is_none())
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if let Some(config) = &current_config {
+                                    app.fill_ip(config, None, window, cx);
+                                }
+                            })),
+                    ),
             )
+            .child(ui::on_enter(register, cx, |app, window, cx| {
+                app.save_profile(window, cx)
+            }))
             .child(
-                ui::control("ip-save", "設定を登録")
-                    .disabled(applying)
-                    .on_click(cx.listener(|app, _, window, cx| app.save_profile(window, cx))),
-            )
-            .child(
-                ui::control("ip-new", "新しい設定")
-                    .disabled(applying)
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.network.active_profile = None;
-                        app.network.ip.set("name", "", window, cx);
-                        app.network.ip.set("group", "", window, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                ui::control("ip-remove", "登録を削除")
-                    .disabled(active_profile.is_none() || applying)
-                    .on_click(cx.listener(|app, _, window, cx| app.remove_profile(window, cx))),
-            )
-            .child(
-                ui::primary("ip-apply", "IP設定を適用")
-                    .disabled(!can_apply)
-                    .on_click(cx.listener(|app, _, window, cx| app.apply_ip(window, cx))),
-            )
-            .child(
-                ui::control(
-                    "ip-history",
-                    if history {
-                        "登録した設定"
-                    } else {
-                        "変更の履歴"
-                    },
-                )
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.network.settings_history = !app.network.settings_history;
-                    cx.notify();
-                })),
+                ui::bar()
+                    .child(
+                        ui::control(
+                            "ip-save",
+                            if active_profile.is_some() {
+                                "登録を更新"
+                            } else {
+                                "設定を登録"
+                            },
+                        )
+                        .disabled(applying)
+                        .on_click(cx.listener(|app, _, window, cx| app.save_profile(window, cx))),
+                    )
+                    .child(
+                        ui::control("ip-remove", "削除")
+                            .disabled(active_profile.is_none() || applying)
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.remove_profile(window, cx)),
+                            ),
+                    )
+                    .child(
+                        ui::control("ip-new", "選択を解除")
+                            .disabled(active_profile.is_none() || applying)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.network.active_profile = None;
+                                app.network.ip.set("name", "", window, cx);
+                                app.network.ip.set("group", "", window, cx);
+                                cx.notify();
+                            })),
+                    ),
             );
         let table = if history {
-            let pairs = self
-                .network
-                .ip_changes
-                .iter()
-                .map(|c| c.before.clone())
-                .collect::<Vec<_>>();
-            let rows = self
-                .network
-                .ip_changes
+            let changes = &self.network.ip_changes;
+            let pairs = changes.iter().map(|c| c.before.clone()).collect::<Vec<_>>();
+            let rows = changes
                 .iter()
                 .map(|c| {
                     ui::cells([
                         date(c.at),
-                        c.nic_name.clone(),
-                        c.label.clone(),
                         format_config(&c.before),
                         format_config(&c.after),
+                        c.label.clone(),
+                        c.nic_name.clone(),
                     ])
                 })
                 .collect();
             let click = ui::row_callback(cx, move |app, index, window, cx| {
-                app.fill_config(&pairs[index], window, cx);
+                // 登録した設定とは別のものなので、登録の選択と名前は外す
+                app.fill_ip(&pairs[index], None, window, cx);
             });
-            ui::table(
-                "ip-changes",
-                &[
-                    ("日時", 1.),
-                    ("NIC", 1.),
-                    ("設定名", 1.),
-                    ("変更前", 2.),
-                    ("変更後", 2.),
-                ],
-                Rc::new(rows),
-                Some(click),
-                cx,
-            )
+            ui::table("ip-changes", CHANGES, Rc::new(rows))
+                .click(click)
+                .empty("IP設定の変更はまだありません")
         } else {
+            let profiles = self.network.profiles.clone();
             let rows = profiles
                 .iter()
-                .map(|p| ui::cells([p.group.clone(), p.name.clone(), format_config(&p.config)]))
+                .map(|p| ui::cells([p.name.clone(), format_config(&p.config), p.group.clone()]))
                 .collect();
+            let row = profiles.iter().position(|p| Some(p.id) == active_profile);
             let click = ui::row_callback(cx, move |app, index, window, cx| {
-                let profile = &profiles[index];
-                app.network.active_profile = Some(profile.id);
-                app.network.ip.set("name", profile.name.clone(), window, cx);
-                app.network
-                    .ip
-                    .set("group", profile.group.clone(), window, cx);
-                app.fill_config(&profile.config, window, cx);
+                app.open_profile(&profiles[index], window, cx);
             });
-            ui::table(
-                "ip-profiles",
-                &[("設備", 1.), ("設定名", 2.), ("IP設定", 3.)],
-                Rc::new(rows),
-                Some(click),
-                cx,
-            )
-        };
+            ui::table("ip-profiles", PROFILES, Rc::new(rows))
+                .click(click)
+                .selected(row)
+                .empty("右の欄に入れた設定に名前を付けて登録すると、次から選ぶだけで入ります")
+        }
+        .pane(true)
+        .render(window, cx);
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(div().child("現在の設定  ").child(summary))
-            .child(form)
-            .child(buttons)
-            .child(table)
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(title_now),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_HEADING))
+                            .font_weight(FontWeight::BOLD)
+                            .child(addresses),
+                    )
+                    .child(method),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_3()
+                            .child(ui::choice(
+                                "ip-view",
+                                &[(false, "登録した設定"), (true, "変更の履歴")],
+                                history,
+                                true,
+                                cx,
+                                |app, history, _, _| app.network.settings_history = history,
+                            ))
+                            .when(history, |list| {
+                                list.child(
+                                    div()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("選ぶと、変更する前の設定が右の欄に入ります"),
+                                )
+                            })
+                            .child(table),
+                    )
+                    .child(pane),
+            )
     }
 
-    fn fill_config(&mut self, config: &IpConfig, window: &mut Window, cx: &mut Context<Self>) {
-        let fields = &mut self.network.ip;
-        fields.set(
-            "mode",
-            if config.dhcp { "DHCP" } else { "固定" },
-            window,
-            cx,
-        );
-        fields.set(
-            "addresses",
-            config
-                .addresses
-                .iter()
-                .map(|a| format!("{}/{}", a.ip, a.prefix))
-                .collect::<Vec<_>>()
-                .join(", "),
-            window,
-            cx,
-        );
-        fields.set("gateways", join_ips(&config.gateways), window, cx);
-        fields.set(
-            "dns",
-            if config.dns_auto {
-                String::new()
-            } else {
-                join_ips(&config.dns)
-            },
-            window,
-            cx,
-        );
+    pub fn open_profile(&mut self, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) {
+        self.fill_ip(&profile.config, Some(profile), window, cx);
+    }
+
+    /// 最初は、選んだ NIC の現在の設定を入れておく
+    pub fn start_ip_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let config = self
+            .nics
+            .iter()
+            .find(|nic| Some(&nic.guid) == self.nic.as_ref())
+            .and_then(|nic| nic.config.clone());
+        let net = &self.network;
+        let untouched = net
+            .ip_base
+            .as_ref()
+            .is_none_or(|base| *base == net.ip_input(cx));
+        if let Some(config) = config.filter(|_| untouched) {
+            let form = ip_form(&config, None);
+            self.network.ip_base = Some(form.clone());
+            self.put_ip_form(form, window, cx);
+        }
+    }
+
+    fn put_ip_form(&mut self, form: IpForm, window: &mut Window, cx: &mut Context<Self>) {
+        let net = &mut self.network;
+        net.ip_fixed = form.fixed;
+        net.active_profile = form.active;
+        net.ip.put(IP_KEYS, form.values, window, cx);
         cx.notify();
     }
 
-    fn save_profile(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let config = match read_config(&self.network.ip, cx) {
+    /// 設定を欄に写す。打ちかけの値は Ctrl+Z で戻せる
+    fn fill_ip(
+        &mut self,
+        config: &IpConfig,
+        profile: Option<&Profile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let net = &mut self.network;
+        let before = net.ip_input(cx);
+        let after = ip_form(config, profile);
+        if before != after {
+            net.ip_steps.push((
+                Some(IpItem::Form(before)),
+                Some(IpItem::Form(after.clone())),
+            ));
+        }
+        self.put_ip_form(after, window, cx);
+    }
+
+    fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let config = match read_config(&self.network.ip, !self.network.ip_fixed, cx) {
             Ok(c) => c,
             Err(error) => return self.error(Page::Ip, error, cx),
         };
         let fields = &self.network.ip;
         let name: String = fields.get("name", cx).trim().into();
         if name.is_empty() {
+            fields.focus("name", window, cx);
             return self.status(Page::Ip, "設定名を入力してください", true, cx);
         }
+        let id = self.network.active_profile.unwrap_or(0);
         let profile = Profile {
-            id: self.network.active_profile.unwrap_or(0),
+            id,
             name,
             group: fields.get("group", cx).trim().into(),
             config,
         };
-        let store = self.backend.store.clone();
-        self.background(
-            Page::Ip,
-            window,
-            cx,
-            move || store.save_profile(&profile),
-            |app, result, window, cx| match result {
-                Ok(id) => {
-                    app.network.active_profile = Some(id);
-                    app.load_profiles(window, cx);
-                }
-                Err(error) => app.error(Page::Ip, error, cx),
-            },
-        );
+        self.put_profile(id, Some(profile), None, window, cx);
     }
 
     fn remove_profile(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(id) = self.network.active_profile else {
-            return;
-        };
+        if let Some(id) = self.network.active_profile {
+            self.put_profile(id, None, None, window, cx);
+        }
+    }
+
+    /// 登録した設定の編集を1つ戻す、またはやり直す
+    pub fn step_profile(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.network.ip_steps.peek(back) {
+            Some((_, Some(IpItem::Form(form)))) => {
+                self.network.ip_steps.done(back);
+                self.put_ip_form(form, window, cx);
+            }
+            Some((from, to)) => {
+                let profile = |item| match item {
+                    Some(IpItem::Profile(profile)) => Some(profile),
+                    _ => None,
+                };
+                let (from, to) = (profile(from), profile(to));
+                let id = from.or(to.clone()).map_or(0, |profile| profile.id);
+                self.put_profile(id, to, Some(back), window, cx);
+            }
+            None => {}
+        }
+    }
+
+    /// 登録した設定を next にする。next がなければ消す。step は、戻す操作かやり直す操作のとき
+    fn put_profile(
+        &mut self,
+        id: i64,
+        next: Option<Profile>,
+        step: Option<bool>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.network.profiles.iter().find(|p| p.id == id).cloned();
         let store = self.backend.store.clone();
         self.background(
             Page::Ip,
             window,
             cx,
-            move || store.remove_profile(id),
-            |app, result, window, cx| match result {
-                Ok(()) => {
-                    app.network.active_profile = None;
-                    app.load_profiles(window, cx);
+            move || match next {
+                Some(mut profile) => {
+                    profile.id = store.save_profile(&profile)?;
+                    Ok(Some(profile))
                 }
-                Err(error) => app.error(Page::Ip, error, cx),
+                None => store.remove_profile(id).map(|()| None),
+            },
+            move |app, result, window, cx| {
+                let next = match result {
+                    Ok(next) => next,
+                    Err(error) => return app.error(Page::Ip, error, cx),
+                };
+                let net = &mut app.network;
+                net.active_profile = next.as_ref().map(|profile| profile.id);
+                let message = match (&next, step) {
+                    (_, Some(true)) => "元に戻しました",
+                    (_, Some(false)) => "やり直しました",
+                    (Some(_), None) => "設定を登録しました",
+                    (None, None) => "登録を削除しました。Ctrl+Z で元に戻せます",
+                };
+                if step.is_some()
+                    && let Some(profile) = &next
+                {
+                    app.put_ip_form(ip_form(&profile.config, Some(profile)), window, cx);
+                }
+                match step {
+                    Some(back) => app.network.ip_steps.done(back),
+                    None => app
+                        .network
+                        .ip_steps
+                        .push((before.map(IpItem::Profile), next.map(IpItem::Profile))),
+                }
+                ui::focus_table(window, cx);
+                app.load_profiles(window, cx);
+                app.status(Page::Ip, message, false, cx);
             },
         );
     }
@@ -1014,21 +1963,20 @@ impl NetKit {
         if self.network.applying || self.benchmark {
             return;
         }
-        let request = self
-            .nic_required()
-            .and_then(|nic| read_config(&self.network.ip, cx).map(|config| (nic, config)));
+        let request = self.nic_required().and_then(|nic| {
+            read_config(&self.network.ip, !self.network.ip_fixed, cx).map(|config| (nic, config))
+        });
         let (guid, config) = match request {
             Ok(args) => args,
             Err(error) => return self.error(Page::Ip, error, cx),
         };
         let label = self.network.ip.get("name", cx).to_string();
-        let name = self
-            .nics
-            .iter()
-            .find(|n| n.guid == guid)
-            .map_or("NIC", |n| &n.name);
+        let nic = self.nics.iter().find(|n| n.guid == guid);
+        let name = nic.map_or("NIC", |n| &n.name);
+        let before = nic.and_then(|n| n.config.clone());
         let question = format!(
-            "{name} を {} に変更します。通信が一時的に止まります。",
+            "「{name}」を {} から {} に変更します。適用する間、このNICの通信が止まります。",
+            before.as_ref().map_or("不明".into(), format_config),
             format_config(&config)
         );
         let answer = window.prompt(
@@ -1091,119 +2039,223 @@ impl NetKit {
     }
 }
 
-fn apply_scan_event(state: &mut ScanState, event: ScanEvent, duplicates: bool) {
+pub fn apply_scan_event(state: &mut ScanState, event: ScanEvent, duplicates: bool) {
     match event {
-        ScanEvent::Ping(event) => {
-            let (status, ms, ttl) = match event.reply {
-                Reply::Ok { rtt, ttl } => (
-                    "応答あり".into(),
-                    format!("{:.2}", rtt as f64 / 1000.),
-                    ttl.to_string(),
-                ),
-                Reply::Timeout => ("応答なし".into(), "—".into(), "—".into()),
-                Reply::Unreachable { from } => (
-                    format!("到達不能 {}", from.map_or(String::new(), |a| a.to_string())),
-                    "—".into(),
-                    "—".into(),
-                ),
-                Reply::Failed { message } => (message, "—".into(), "—".into()),
-            };
-            state.rows.insert(
-                (event.ip, event.seq as u16),
-                ui::cells([event.ip.to_string(), event.seq.to_string(), status, ms, ttl]),
-            );
-        }
+        ScanEvent::Ping(event) => state.pings.entry(event.ip).or_default().push(event.reply),
         ScanEvent::Port(event) => {
             let status = match event.state {
-                "open" => "開いている",
-                "refused" => "閉じている",
-                "timeout" => "応答なし",
-                "unreachable" => "到達不能",
-                _ => "失敗",
+                "open" => "開いている".into(),
+                "refused" => ui::toned("閉じている", Tone::Muted),
+                "timeout" => ui::toned("応答なし", Tone::Bad),
+                "unreachable" => ui::toned("到達不能", Tone::Bad),
+                _ => ui::toned("失敗", Tone::Bad),
             };
             state.rows.insert(
                 (event.ip, event.port),
-                ui::cells([
-                    event.ip.to_string(),
-                    event.port.to_string(),
-                    status.into(),
-                    event
-                        .took
-                        .map_or("—".into(), |t| format!("{:.2}", t as f64 / 1000.)),
-                    event.message.unwrap_or_default(),
-                ]),
+                vec![
+                    event.ip.to_string().into(),
+                    event.port.to_string().into(),
+                    status,
+                    event.took.map_or(String::new(), format_ms).into(),
+                    event.message.unwrap_or_default().into(),
+                ],
             );
         }
         ScanEvent::Arp(scan::ArpEvent::Method { method }) => {
             state.method = if method == "npcap" {
-                "Npcap"
+                ""
             } else {
-                "Windows の応答は1回につき1台"
+                "Npcapなし（重複を見落とすことがあります）"
             }
         }
-        ScanEvent::Arp(scan::ArpEvent::Progress { done, total }) => {
+        ScanEvent::Arp(scan::ArpEvent::Progress { done, .. }) => {
             state.received = done;
-            state.total = total;
         }
         ScanEvent::Arp(scan::ArpEvent::Found { ip, owners, own }) => {
             if duplicates && owners.len() < 2 {
                 return;
             }
-            let mac = owners
-                .iter()
-                .map(|o| o.mac.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let vendor = owners
-                .iter()
-                .map(|o| o.vendor.unwrap_or("未登録"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let count = owners
-                .iter()
-                .map(|o| o.count.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            state.rows.insert(
-                (ip, 0),
-                ui::cells([
-                    if own {
-                        format!("{ip}（このPC）")
-                    } else {
-                        ip.to_string()
-                    },
-                    mac,
-                    vendor,
-                    count,
-                ]),
-            );
-            if !duplicates {
-                if state
-                    .registration
-                    .as_ref()
-                    .is_some_and(|(selected, _)| *selected == ip)
-                {
-                    state.registration = (owners.len() == 1).then(|| (ip, owners[0].clone()));
-                }
-                state.owners.insert(ip, owners);
+            let tone = if duplicates { Tone::Bad } else { Tone::Plain };
+            // 1台を1行にして、どの機器の回数かを読めるようにする
+            state.rows.retain(|(row, _), _| *row != ip);
+            for (index, owner) in owners.iter().enumerate() {
+                state.rows.insert(
+                    (ip, index as u16),
+                    vec![
+                        ip.to_string().into(),
+                        ui::toned(owner.mac.clone(), tone),
+                        match owner.vendor {
+                            Some(vendor) => vendor.into(),
+                            None => ui::toned("不明", Tone::Muted),
+                        },
+                        owner.count.to_string().into(),
+                    ],
+                );
             }
+            if own {
+                state.own = Some(ip);
+            }
+            state.owners.insert(ip, owners);
         }
     }
 }
 
+/// 画面とCSVに出す日時。このPCの時刻で表す
 pub fn date(ms: i64) -> String {
-    jiff::Timestamp::from_millisecond(ms)
-        .map_or("—".into(), |time| time.strftime("%F %T UTC").to_string())
+    local(ms, "%Y/%m/%d %H:%M:%S")
 }
 
-fn outage_values(row: &Outage) -> Vec<String> {
+/// 通信の順序がわかるように、1/1000秒まで出す
+pub fn clock(ms: i64) -> String {
+    local(ms, "%H:%M:%S%.3f")
+}
+
+fn local(ms: i64, format: &str) -> String {
+    jiff::Timestamp::from_millisecond(ms).map_or(String::new(), |time| {
+        time.to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime(format)
+            .to_string()
+    })
+}
+
+fn now() -> i64 {
+    #[cfg(feature = "review")]
+    return crate::review::NOW;
+    #[cfg(not(feature = "review"))]
+    now_ms()
+}
+
+/// マイクロ秒を、ミリ秒の文字にする
+fn format_ms(us: u32) -> String {
+    format!("{:.2}", f64::from(us) / 1000.)
+}
+
+fn span(ms: i64) -> String {
+    let seconds = ms.max(0) / 1000;
+    match seconds {
+        0..60 => format!("{seconds}秒"),
+        60..3600 => format!("{}分", seconds / 60),
+        3600..86400 => format!("{}時間{}分", seconds / 3600, seconds % 3600 / 60),
+        _ => format!("{}日{}時間", seconds / 86400, seconds % 86400 / 3600),
+    }
+}
+
+fn scaled(value: u64, base: f64, units: &[&str]) -> String {
+    let (mut value, mut unit) = (value as f64, 0);
+    while value >= base && unit + 1 < units.len() {
+        value /= base;
+        unit += 1;
+    }
+    let text = format!("{value:.1}");
+    format!("{} {}", text.trim_end_matches(".0"), units[unit])
+}
+
+fn bytes(value: u64) -> String {
+    scaled(value, 1024., &["バイト", "KB", "MB", "GB", "TB"])
+}
+
+fn speed(nic: &os::Nic) -> String {
+    if nic.up {
+        scaled(nic.speed_in, 1000., &["bps", "kbps", "Mbps", "Gbps"])
+    } else {
+        String::new()
+    }
+}
+
+/// 切断中は、つないだときに使う固定のIPアドレスを見せる
+fn nic_addresses(nic: &os::Nic) -> Vec<ui::Cell> {
+    if !nic.addresses.is_empty() {
+        return nic
+            .addresses
+            .iter()
+            .map(|a| format!("{}/{}", a.ip, a.prefix).into())
+            .collect();
+    }
+    let set = nic.config.iter().flat_map(|config| &config.addresses);
+    set.map(|a| ui::toned(format!("{}/{}（未使用）", a.ip, a.prefix), Tone::Muted))
+        .collect()
+}
+
+fn assignment(nic: &os::Nic) -> &'static str {
+    match &nic.config {
+        Some(config) if config.dhcp => "DHCP",
+        Some(_) => "固定",
+        None => "不明",
+    }
+}
+
+fn watch_cells(state: &State) -> ui::Cells {
+    let watch = &state.watch;
+    let (status, tone) = match state.state {
+        "up" => ("応答あり", Tone::Plain),
+        "down" => ("通信断", Tone::Bad),
+        "stopped" => ("停止", Tone::Muted),
+        _ => ("応答待ち", Tone::Muted),
+    };
     vec![
-        row.name.clone(),
-        row.host.clone(),
-        date(row.down_at),
-        row.up_at.or(row.stopped_at).map_or("継続中".into(), date),
-        row.reason.clone(),
+        ui::toned(status, tone),
+        ui::toned(watch.name.clone(), tone),
+        state
+            .last
+            .filter(|_| state.state == "up")
+            .and_then(|last| last.rtt)
+            .map_or(String::new(), format_ms)
+            .into(),
+        state
+            .since
+            .filter(|_| state.state != "stopped")
+            .map_or(String::new(), |since| span(now() - since))
+            .into(),
+        ui::toned(state.reason.clone().unwrap_or_default(), tone),
+        watch.host.to_string().into(),
+        if watch.method == "tcp" {
+            format!("TCP {}", watch.port)
+        } else {
+            "Ping".into()
+        }
+        .into(),
     ]
+}
+
+fn outage_cells(row: &Outage) -> ui::Cells {
+    let end = row.up_at.or(row.stopped_at);
+    vec![
+        date(row.down_at).into(),
+        row.name.clone().into(),
+        match (row.up_at, row.stopped_at) {
+            (Some(at), _) => date(at).into(),
+            (None, Some(_)) => ui::toned("監視を停止", Tone::Muted),
+            (None, None) => ui::toned("継続中", Tone::Bad),
+        },
+        span(end.unwrap_or_else(now) - row.down_at).into(),
+        row.reason.clone().into(),
+        row.host.clone().into(),
+    ]
+}
+
+fn ip_form(config: &IpConfig, profile: Option<&Profile>) -> IpForm {
+    let addresses = config
+        .addresses
+        .iter()
+        .map(|a| format!("{}/{}", a.ip, a.prefix))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let dns = if config.dns_auto {
+        String::new()
+    } else {
+        join_ips(&config.dns)
+    };
+    IpForm {
+        values: [
+            addresses,
+            join_ips(&config.gateways),
+            dns,
+            profile.map_or(String::new(), |p| p.name.clone()),
+            profile.map_or(String::new(), |p| p.group.clone()),
+        ],
+        fixed: !config.dhcp,
+        active: profile.map(|p| p.id),
+    }
 }
 
 fn join_ips(ips: &[Ipv4Addr]) -> String {
@@ -1226,21 +2278,17 @@ fn format_config(config: &IpConfig) -> String {
     }
 }
 
-fn read_config(fields: &Fields, cx: &App) -> Result<IpConfig> {
+fn read_config(fields: &Fields, dhcp: bool, cx: &App) -> Result<IpConfig> {
     let parse_ips = |key, label| -> Result<Vec<Ipv4Addr>> {
         normalized(&fields.get(key, cx))
             .split(|c: char| c.is_whitespace() || c == ',')
             .filter(|w| !w.is_empty())
             .map(|w| {
-                w.parse()
-                    .map_err(|_| Error::invalid(format!("{label}を確認してください")))
+                w.parse().map_err(|_| {
+                    fields.wrong(key, format!("{label}は 192.168.1.1 の形で入力してください"))
+                })
             })
             .collect()
-    };
-    let dhcp = match fields.get("mode", cx).trim().to_ascii_lowercase().as_str() {
-        "dhcp" => true,
-        "固定" => false,
-        _ => return Err(Error::invalid("方法は DHCP または 固定 を入力してください")),
     };
     let addresses = if dhcp {
         Vec::new()
@@ -1250,7 +2298,10 @@ fn read_config(fields: &Fields, cx: &App) -> Result<IpConfig> {
             .filter(|w| !w.is_empty())
             .map(|w| {
                 let invalid = || {
-                    Error::invalid("IPv4/プレフィックスを確認してください（例 192.168.1.10/24）")
+                    fields.wrong(
+                        "addresses",
+                        "IPアドレスは 192.168.1.10/24 の形で入力してください",
+                    )
                 };
                 let (ip, prefix) = w.split_once('/').ok_or_else(invalid)?;
                 Ok(Cidr {

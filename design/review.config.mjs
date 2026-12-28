@@ -37,6 +37,20 @@ export default {
     },
     nic: { 詳細を開く: async (page) => { await page.waitForTimeout(4500); await page.getByRole("gridcell", { name: "イーサネット", exact: true }).click() } },
   },
+  /** ネイティブ版（src-gpui/src）の画面と、そのファイル。撮る場面は src-gpui/src/review.rs に書く */
+  native: {
+    ledger: "device.rs",
+    monitor: "network.rs",
+    ping: "network.rs",
+    arp: "network.rs",
+    duplicate: "network.rs",
+    ports: "network.rs",
+    capture: "tools.rs",
+    comm: "tools.rs",
+    mac: "device.rs",
+    ip: "network.rs",
+    nic: "network.rs",
+  },
   /** 審査しない画面と、その理由 */
   skip: {},
 }

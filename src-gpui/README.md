@@ -22,6 +22,12 @@ cargo run --release --locked --manifest-path src-gpui/Cargo.toml -- --data-dir .
 
 この版の画面は台帳の詳細ペイン、調査ごとの結果表、キャプチャの200件ずつの一覧を使う。同時に持てる実行結果は各調査画面につき1件、キャプチャと通信セッションはアプリ全体で各1件。
 
+## 画面を直すとき
+
+- 色、余白、寸法は `design/ui/styles/tokens.css` の名前を使う。`build.rs` が読み取って `src/tokens.rs` の定数を作るので、値を二重に持たない
+- 表、入力欄、ボタン、詳細の枠は `src/ui.rs` の部品を使う。表は矢印、PageUp、PageDown、Home、End で行を移り、Enter で開く。Esc で詳細を閉じ、Ctrl+Z と Ctrl+Y で台帳、監視、IP設定の変更を戻す
+- `npm run review` は、11画面を見本のデータで開いて画像を撮る。撮る場面は `src/review.rs` に足す。Linux で Xvfb、ImageMagick、日本語フォントが要る。見本のデータは `review` の機能を付けて組み立てたときだけ入る
+
 ## 動作速度の計測
 
 Linux の同一 X11 ディスプレイ上で、`main` のフロントエンドと GPUI のリリースビルドを順番に実行する。別チェックアウトを基準にするときは `NETKIT_MAIN` にそのディレクトリを指定する。基準のチェックアウトに `npm ci` 済みの状態で、以下を実行する。

@@ -1,6 +1,7 @@
 //! 台帳、CSV、メーカー検索。
 use crate::{
     app::{Fields, NetKit, Page},
+    tokens::*,
     ui,
 };
 use gpui::{prelude::*, *};
@@ -19,15 +20,15 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const COLUMNS: &[(&str, f32)] = &[
-    ("設備", 1.),
-    ("機器名", 2.),
-    ("IPアドレス", 1.15),
-    ("MACアドレス", 1.45),
-    ("メーカー", 1.05),
-    ("型式", 1.),
-    ("設置場所", 1.),
-    ("備考", 1.),
+const COLUMNS: &[ui::Col] = &[
+    ui::col("設備", 1., 88.),
+    ui::col("機器名", 2., 120.),
+    ui::col("IPアドレス", 0.6, 116.),
+    ui::col("MACアドレス", 0.6, 152.),
+    ui::col("メーカー", 1., 88.),
+    ui::col("型式", 1.2, 120.),
+    ui::col("設置場所", 1., 104.),
+    ui::col("備考", 1.4, 104.),
 ];
 const KEYS: &[&str; 8] = &[
     "group", "name", "ip", "mac", "maker", "model", "place", "note",
@@ -44,14 +45,16 @@ const CSV_NAMES: &[&[&str]] = &[
 ];
 
 pub struct Devices {
-    ledger: Ledger,
+    pub ledger: Ledger,
     rows: Rc<Vec<ui::Cells>>,
     indices: Rc<Vec<usize>>,
     search: Entity<InputState>,
     _search: Subscription,
     editor: Option<Option<String>>,
     edit: Fields,
-    mac: Fields,
+    /// 保存せずに別の行へ移ったときの、書きかけの値
+    drafts: HashMap<Option<String>, [String; 8]>,
+    pub mac: Fields,
     mac_rows: Rc<Vec<ui::Cells>>,
     undo: Vec<Ledger>,
     redo: Vec<Ledger>,
@@ -74,6 +77,7 @@ impl Devices {
             _search: subscription,
             editor: None,
             edit: Fields::default(),
+            drafts: HashMap::new(),
             indices: Rc::default(),
             rows: Rc::default(),
             mac: Fields::default(),
@@ -84,6 +88,22 @@ impl Devices {
         };
         this.rebuild(cx);
         this
+    }
+
+    /// 書きかけを捨てて閉じる
+    pub fn discard(&mut self) {
+        if let Some(id) = self.editor.take() {
+            self.drafts.remove(&id);
+        }
+    }
+
+    fn saved(&self, id: &Option<String>) -> [String; 8] {
+        self.ledger
+            .devices
+            .iter()
+            .find(|device| Some(&device.id) == id.as_ref())
+            .map(|device| values(device).map(str::to_owned))
+            .unwrap_or_default()
     }
 
     fn rebuild(&mut self, cx: &App) {
@@ -117,6 +137,7 @@ impl NetKit {
     pub fn ledger(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let state = &mut self.devices;
         let saving = state.saving;
+        let (no_undo, no_redo) = (state.undo.is_empty(), state.redo.is_empty());
         let indices = state.indices.clone();
         let on_row = ui::row_callback(cx, move |view, row, window, cx| {
             if !view.devices.saving {
@@ -125,7 +146,7 @@ impl NetKit {
             }
         });
         let controls = ui::bar()
-            .child(ui::field("台帳を検索", &state.search, 240.))
+            .child(ui::field("台帳を検索", &state.search, WIDTH_FIELD_MD, cx))
             .child(
                 ui::primary("add", "機器を追加").disabled(saving).on_click(
                     cx.listener(|view, _, window, cx| view.edit_device(None, window, cx)),
@@ -138,7 +159,7 @@ impl NetKit {
             )
             .child(ui::control("export", "CSVに保存").on_click(cx.listener(
                 |view, _, window, cx| {
-                    let rows = std::iter::once(COLUMNS.iter().map(|c| c.0.to_owned()).collect())
+                    let rows = std::iter::once(COLUMNS.iter().map(|c| c.name.to_owned()).collect())
                         .chain(
                             view.devices
                                 .ledger
@@ -149,53 +170,48 @@ impl NetKit {
                         .collect();
                     view.save_csv(Page::Ledger, "機器台帳.csv", rows, window, cx);
                 },
-            )))
-            .child(
-                ui::control("undo", "元に戻す")
-                    .disabled(saving || state.undo.is_empty())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if let Some(next) = view.devices.undo.last().map(copy_ledger) {
-                            view.commit_ledger(next, Change::Undo, window, cx);
-                        }
-                    })),
-            )
-            .child(
-                ui::control("redo", "やり直す")
-                    .disabled(saving || state.redo.is_empty())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if let Some(next) = view.devices.redo.last().map(copy_ledger) {
-                            view.commit_ledger(next, Change::Redo, window, cx);
-                        }
-                    })),
-            );
-        let table = ui::table("devices", COLUMNS, state.rows.clone(), Some(on_row), cx);
+            )));
+        let selected = state.editor.as_ref().and_then(|id| {
+            state
+                .indices
+                .iter()
+                .position(|index| Some(&state.ledger.devices[*index].id) == id.as_ref())
+        });
+        let table = ui::table("devices", COLUMNS, state.rows.clone())
+            .click(on_row)
+            .selected(selected)
+            .pane(state.editor.is_some())
+            .empty(if state.ledger.devices.is_empty() {
+                "台帳は空です。機器を追加するか、CSVを取り込んでください"
+            } else {
+                "検索に当てはまる機器はありません"
+            })
+            .render(window, cx);
         let detail = state.editor.clone().map(|editing| {
             let editing_existing = editing.is_some();
             let fields = &mut self.devices.edit;
-            let mut form = div()
-                .id("device-editor")
-                .w(px(280.))
-                .flex_none()
-                .p_4()
-                .gap_2()
-                .flex()
-                .flex_col()
-                .overflow_y_scroll()
-                .border_l_1()
-                .border_color(cx.theme().border)
-                .child(
-                    div()
-                        .font_weight(FontWeight::BOLD)
-                        .child(if editing_existing {
-                            "機器の詳細"
-                        } else {
-                            "機器を追加"
-                        }),
-                );
-            for (key, (name, _)) in KEYS.iter().zip(COLUMNS) {
-                form = form.child(fields.field(key, name, "", 248., window, cx));
+            let form = ui::pane(
+                "device-editor",
+                if editing_existing {
+                    "機器の詳細"
+                } else {
+                    "機器を追加"
+                },
+                cx,
+            );
+            let mut inputs = ui::bar();
+            for (key, col) in KEYS.iter().zip(COLUMNS) {
+                let width = if matches!(*key, "maker" | "model" | "place" | "note") {
+                    (ui::PANE_BODY - SPACING_2) / 2.
+                } else {
+                    ui::PANE_BODY
+                };
+                inputs = inputs.child(fields.field(key, col.name, "", width, window, cx));
             }
-            form.child(
+            form.child(ui::on_enter(inputs, cx, |view, window, cx| {
+                view.save_device(window, cx)
+            }))
+            .child(
                 ui::bar()
                     .child(
                         ui::primary("save-device", "保存")
@@ -205,8 +221,10 @@ impl NetKit {
                             ),
                     )
                     .child(ui::control("close-device", "閉じる").on_click(cx.listener(
-                        |view, _, _, cx| {
-                            view.devices.editor = None;
+                        |view, _, window, cx| {
+                            view.devices.discard();
+                            view.clear_status(Page::Ledger, cx);
+                            ui::focus_table(window, cx);
                             cx.notify();
                         },
                     )))
@@ -221,7 +239,8 @@ impl NetKit {
                     }),
             )
             .when(editing_existing, |form| {
-                form.child(
+                form.child(ui::labeled(
+                    "この機器を調べる",
                     ui::bar().children(
                         [Page::Ping, Page::Ports, Page::Capture, Page::Monitor]
                             .into_iter()
@@ -234,7 +253,7 @@ impl NetKit {
                                     }))
                             }),
                     ),
-                )
+                ))
             })
         });
         div()
@@ -246,8 +265,29 @@ impl NetKit {
             .child(controls)
             .child(
                 div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("{} 件", self.devices.indices.len())),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{}件", self.devices.indices.len())),
+                    )
+                    .child(
+                        ui::control("undo", "元に戻す")
+                            .disabled(saving || no_undo)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.step_ledger(true, window, cx)
+                            })),
+                    )
+                    .child(
+                        ui::control("redo", "やり直す")
+                            .disabled(saving || no_redo)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.step_ledger(false, window, cx)
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -289,35 +329,79 @@ impl NetKit {
         }
     }
 
-    fn edit_device(&mut self, device: Option<Device>, window: &mut Window, cx: &mut Context<Self>) {
-        let state = &mut self.devices;
-        state.editor = Some(device.as_ref().map(|d| d.id.clone()));
-        let values = device.as_ref().map(values).unwrap_or([""; 8]);
-        for (key, value) in KEYS.iter().zip(values) {
-            state.edit.set(key, value.to_owned(), window, cx);
-        }
-        state.edit.focus("name", window, cx);
+    pub fn edit_device(
+        &mut self,
+        device: Option<Device>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_status(Page::Ledger, cx);
+        let state = &mut self.devices;
+        let mut kept = false;
+        if let Some(id) = state.editor.take() {
+            let current = state.edit.values(*KEYS, cx);
+            if current != state.saved(&id) {
+                kept = true;
+                state.drafts.insert(id, current);
+            }
+        }
+        let id = device.as_ref().map(|d| d.id.clone());
+        let draft = state.drafts.remove(&id);
+        let restored = draft.is_some();
+        let values = draft.unwrap_or_else(|| state.saved(&id));
+        state.editor = Some(id);
+        state.edit.put(*KEYS, values, window, cx);
+        state.edit.focus("name", window, cx);
+        if restored {
+            self.status(
+                Page::Ledger,
+                "保存していない書きかけの内容です。Esc で捨てて、保存した内容に戻せます",
+                false,
+                cx,
+            );
+        } else if kept {
+            self.status(
+                Page::Ledger,
+                "前の行の書きかけを残しました。その行を開くと、続きから入力できます",
+                false,
+                cx,
+            );
+        }
     }
 
-    fn save_device(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn save_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = &self.devices;
         let Some(id) = &state.editor else { return };
         let row = KEYS.map(|key| state.edit.get(key, cx).trim().to_owned());
         let mut device = make_device(id.clone().unwrap_or_else(new_id), row);
         if device.name.is_empty() {
-            return self.status(Page::Ledger, "機器名を入力してください", true, cx);
+            {
+                state.edit.focus("name", window, cx);
+                return self.status(Page::Ledger, "機器名を入力してください", true, cx);
+            }
         }
         let previous = state.ledger.devices.iter().find(|row| row.id == device.id);
         if !device.ip.is_empty() && previous.is_none_or(|row| row.ip != device.ip) {
             device.ip = normalized(&device.ip);
             if device.ip.parse::<std::net::Ipv4Addr>().is_err() {
-                return self.status(Page::Ledger, "IPアドレスを確認してください", true, cx);
+                state.edit.focus("ip", window, cx);
+                return self.status(
+                    Page::Ledger,
+                    "IPアドレスは 192.168.1.10 の形で入力してください",
+                    true,
+                    cx,
+                );
             }
         }
         if !device.mac.is_empty() && previous.is_none_or(|row| row.mac != device.mac) {
             let Some(mac) = addr::parse_mac(&device.mac) else {
-                return self.status(Page::Ledger, "MACアドレスを確認してください", true, cx);
+                state.edit.focus("mac", window, cx);
+                return self.status(
+                    Page::Ledger,
+                    "MACアドレスは 00-01-FC-5A-20-11 の形で入力してください",
+                    true,
+                    cx,
+                );
             };
             device.mac = addr::format_mac(&mac);
         }
@@ -339,6 +423,18 @@ impl NetKit {
         }
     }
 
+    /// 台帳の編集を1つ戻す、またはやり直す
+    pub fn step_ledger(&mut self, back: bool, window: &Window, cx: &mut Context<Self>) {
+        let (from, change) = if back {
+            (&self.devices.undo, Change::Undo)
+        } else {
+            (&self.devices.redo, Change::Redo)
+        };
+        if let Some(next) = from.last().map(copy_ledger) {
+            self.commit_ledger(next, change, window, cx);
+        }
+    }
+
     fn commit_ledger(
         &mut self,
         next: Ledger,
@@ -349,6 +445,8 @@ impl NetKit {
         if self.devices.saving {
             return;
         }
+        let removed = matches!(change, Change::Edit)
+            && next.devices.len() < self.devices.ledger.devices.len();
         let Ledger { groups, devices } = &self.devices.ledger;
         let old = devices
             .iter()
@@ -385,7 +483,7 @@ impl NetKit {
             window,
             cx,
             move || store.save_ledger(&update),
-            move |view, result, _, cx| {
+            move |view, result, window, cx| {
                 view.devices.saving = false;
                 match result {
                     Err(error) => view.error(Page::Ledger, error, cx),
@@ -411,7 +509,13 @@ impl NetKit {
                         }
                         state.editor = None;
                         state.rebuild(cx);
-                        view.status(Page::Ledger, "台帳を保存しました", false, cx);
+                        ui::focus_table(window, cx);
+                        let message = if removed {
+                            "機器を削除しました。Ctrl+Z で元に戻せます"
+                        } else {
+                            "台帳を保存しました"
+                        };
+                        view.status(Page::Ledger, message, false, cx);
                     }
                 }
             },
@@ -498,76 +602,103 @@ impl NetKit {
         });
     }
 
+    pub fn lookup_macs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self;
+        // 日本語入力では、区切りのハイフンが長音や別の横線になることがある
+        let input = normalized(&view.devices.mac.get("mac", cx))
+            .replace(['−', '‐', '‑', '–', 'ー'], "-")
+            .to_uppercase();
+        let terms = input
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '、')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        view.background(
+            Page::Mac,
+            window,
+            cx,
+            move || {
+                Ok(terms
+                    .iter()
+                    .map(|term| oui::lookup(term))
+                    .collect::<Vec<_>>())
+            },
+            |view, result, _, cx| match result {
+                Ok(rows) => {
+                    view.devices.mac_rows = Rc::new(
+                        rows.into_iter()
+                            .map(|row| {
+                                let status = match row.kind {
+                                    "invalid" => {
+                                        "読み取れません。6桁か12桁の0〜9、A〜Fで入力してください"
+                                    }
+                                    "local" => "端末が自分で決めたアドレス（メーカー不明）",
+                                    "multicast" => "一斉送信用のアドレス",
+                                    "unknown" => "一覧にない割り当て",
+                                    _ => "",
+                                };
+                                ui::cells([
+                                    row.vendor.map_or_else(
+                                        || {
+                                            ui::toned(
+                                                status,
+                                                if row.kind == "invalid" {
+                                                    ui::Tone::Bad
+                                                } else {
+                                                    ui::Tone::Muted
+                                                },
+                                            )
+                                        },
+                                        ui::Cell::from,
+                                    ),
+                                    row.mac.unwrap_or_default().into(),
+                                    row.input.into(),
+                                ])
+                            })
+                            .collect(),
+                    )
+                }
+                Err(error) => view.error(Page::Mac, error, cx),
+            },
+        );
+    }
+
     pub fn mac_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let form = ui::bar()
-            .child(self.devices.mac.field(
-                "mac",
-                "MACアドレス（空白またはカンマで区切る）",
-                "",
-                400.,
-                window,
-                cx,
-            ))
-            .child(
-                ui::primary("lookup-mac", "メーカーを検索").on_click(cx.listener(
-                    |view, _, window, cx| {
-                        let input = view.devices.mac.get("mac", cx);
-                        let terms = input
-                            .split(|c: char| c.is_whitespace() || c == ',' || c == '、')
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect::<Vec<_>>();
-                        view.background(
-                            Page::Mac,
-                            window,
-                            cx,
-                            move || {
-                                Ok(terms
-                                    .iter()
-                                    .map(|term| oui::lookup(term))
-                                    .collect::<Vec<_>>())
-                            },
-                            |view, result, _, cx| match result {
-                                Ok(rows) => {
-                                    view.devices.mac_rows = Rc::new(
-                                        rows.into_iter()
-                                            .map(|row| {
-                                                let status = match row.kind {
-                                                    "invalid" => "MACアドレスとして読み取れません",
-                                                    "local" => "ローカルアドレス",
-                                                    "multicast" => "マルチキャスト",
-                                                    "unknown" => "メーカー未登録",
-                                                    _ => "",
-                                                };
-                                                ui::cells([
-                                                    row.input,
-                                                    row.mac.unwrap_or_default(),
-                                                    row.vendor.unwrap_or(status).to_owned(),
-                                                ])
-                                            })
-                                            .collect(),
-                                    )
-                                }
-                                Err(error) => view.error(Page::Mac, error, cx),
-                            },
-                        );
-                    },
-                )),
-            );
+        const VENDORS: &[ui::Col] = &[
+            ui::col("メーカー", 2., 200.),
+            ui::col("MACアドレス", 0.6, 152.),
+            ui::col("入力", 1., 152.),
+        ];
+        let input = self.devices.mac.field(
+            "mac",
+            "MACアドレス（空白かカンマで区切ると、まとめて調べられます）",
+            "",
+            2. * WIDTH_FIELD_LG,
+            window,
+            cx,
+        );
         div()
             .flex()
             .flex_col()
             .gap_3()
             .flex_1()
             .min_h_0()
-            .child(form)
-            .child(ui::table(
-                "vendors",
-                &[("入力", 1.), ("MACアドレス", 1.), ("メーカー", 2.)],
-                self.devices.mac_rows.clone(),
-                None,
-                cx,
-            ))
+            .child(
+                ui::bar()
+                    .child(ui::on_enter(input, cx, |view, window, cx| {
+                        view.lookup_macs(window, cx)
+                    }))
+                    .child(
+                        ui::primary("lookup-mac", "メーカーを検索").on_click(
+                            cx.listener(|view, _, window, cx| view.lookup_macs(window, cx)),
+                        ),
+                    ),
+            )
+            .child(
+                ui::table("vendors", VENDORS, self.devices.mac_rows.clone())
+                    .empty("MACアドレスを入れて検索すると、メーカーが並びます。先頭の6桁だけでも調べられます")
+                    .render(window, cx),
+            )
     }
 }
 
@@ -650,7 +781,7 @@ fn merge_csv(mut ledger: Ledger, rows: Vec<Vec<String>>) -> Result<(Ledger, Stri
     let header: Vec<_> = header.iter().map(|s| csv_key(s)).collect();
     let position = std::array::from_fn::<_, 8, _>(|n| {
         header.iter().position(|cell| {
-            *cell == csv_key(COLUMNS[n].0)
+            *cell == csv_key(COLUMNS[n].name)
                 || CSV_NAMES[n].iter().any(|alias| *cell == csv_key(alias))
         })
     });
@@ -727,7 +858,7 @@ fn merge_csv(mut ledger: Ledger, rows: Vec<Vec<String>>) -> Result<(Ledger, Stri
     Ok((
         ledger,
         format!(
-            "追加 {added} 行、更新 {updated} 行、取り込み対象外 {skipped} 行。IP・MACの形式を確認する項目 {warnings} 件。空欄は台帳の値を保持します。"
+            "追加 {added}行、更新 {updated}行、機器名もIPアドレスもなく取り込まない行 {skipped}行。形式を読み取れないIPアドレスとMACアドレス {warnings}件。CSVが空欄のところは、台帳の値を残します。"
         ),
     ))
 }

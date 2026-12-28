@@ -20,6 +20,10 @@ gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 gpui_platform = "=0.3.0"
 
+[features]
+# 画像の審査用に、見本のデータを入れた画面を順に出す。製品には入れない
+review = []
+
 [profile.release]
 lto = false
 strip = true

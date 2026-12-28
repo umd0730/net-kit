@@ -7,6 +7,9 @@ mod benchmark;
 mod comm_events;
 mod device;
 mod network;
+#[cfg(feature = "review")]
+mod review;
+mod tokens;
 mod tools;
 mod ui;
 
@@ -43,6 +46,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [_, option, path] if option == "--benchmark-fixture" => {
             fixture = Some(serde_json::from_slice(&std::fs::read(path)?)?);
         }
+        #[cfg(feature = "review")]
+        [_, option] if option == "--review" => fixture = Some(review::ledger()),
         [_] => {}
         _ => return Err("使い方: net-kit-gpui [--data-dir 保存先]".into()),
     }
@@ -52,7 +57,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             ui::set_theme(false, None, cx);
-            let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+            let mut bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+            if cfg!(feature = "review") {
+                bounds.origin = Default::default();
+            }
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.), px(640.))),
@@ -61,7 +69,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cx.spawn(async move |cx| {
                 let opened = cx.update(|cx| {
                     cx.open_window(options, move |window, cx| {
-                        window.set_window_title("Net-Kit · GPUI");
+                        window.set_window_title("Net-Kit");
                         let view = cx.new(|cx| NetKit::new(backend, initial, window, cx));
                         cx.new(|cx| Root::new(view, window, cx))
                     })
