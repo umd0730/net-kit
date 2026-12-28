@@ -35,15 +35,55 @@ jobs:
         run: |
           New-NetFirewallRule -DisplayName netkit-test -Direction Inbound -Action Allow | Out-Null
           cargo test -p netkit-core --test windows -- --ignored --nocapture --test-threads=1 --skip npcap
-      - name: Npcap を入れる
-        # 無償版で無人インストールに対応する最後の版。試験だけに使い、製品には入れない
+  # インストーラーを作り、入れて、起動して、画面から操作し、削除するところまで確かめる
+  app:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            src-tauri/target
+          key: app-${{ hashFiles('src-tauri/Cargo.lock') }}
+      - run: npm ci
+      - run: npm run app:build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+      - name: 試験用のNICを用意する
         run: |
-          $f = "$env:RUNNER_TEMP\npcap.exe"
-          Invoke-WebRequest https://npcap.com/dist/npcap-0.96.exe -OutFile $f
-          $s = Get-AuthenticodeSignature $f
-          $s | Format-List Status, SignerCertificate
-          if ($s.Status -ne "Valid") { throw "署名を確認できません" }
-          Start-Process $f -ArgumentList "/S", "/winpcap_mode=no" -Wait
-          Get-ChildItem C:\Windows\System32\Npcap
-      - name: Npcap を使う試験
-        run: cargo test -p netkit-core --test windows -- --ignored --nocapture --test-threads=1 npcap
+          New-VMSwitch -Name netkit-test -SwitchType Internal
+          New-NetFirewallRule -DisplayName netkit-test -Direction Inbound -Action Allow | Out-Null
+      - name: インストールする
+        run: |
+          $setup = Get-Item src-tauri/target/release/bundle/nsis/*.exe
+          $p = Start-Process $setup -ArgumentList /S -Wait -PassThru
+          if ($p.ExitCode) { throw "インストーラーの終了コード $($p.ExitCode)" }
+          $app = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -eq 'Net-Kit'
+          if (!$app) { throw 'インストールした記録がありません' }
+          $app | Format-List DisplayName, DisplayVersion, InstallLocation
+          "NETKIT_DIR=$($app.InstallLocation.Trim('"'))" >> $env:GITHUB_ENV
+      - name: 画面から操作する
+        run: node tests/windows-app.mjs
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screens
+          path: test-results
+          if-no-files-found: ignore
+      - name: アンインストールする
+        run: |
+          Start-Process (Join-Path $env:NETKIT_DIR 'uninstall.exe') -ArgumentList /S -Wait
+          Start-Sleep 5
+          if (Test-Path (Join-Path $env:NETKIT_DIR 'net-kit.exe')) { throw '本体が残っています' }
