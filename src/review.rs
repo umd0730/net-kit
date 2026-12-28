@@ -201,6 +201,14 @@ const STATES: &[(Page, &str, Prepare)] = &[
     (Page::Ports, "結果", |app, window, cx| {
         scanned(app, Page::Ports, window, cx)
     }),
+    (
+        Page::Ports,
+        "開いているポートだけ",
+        |app, window, cx| {
+            scanned(app, Page::Ports, window, cx);
+            app.network.scans.entry(Page::Ports).or_default().open_only = true;
+        },
+    ),
     (Page::Capture, "取得中", captured),
     (Page::Capture, "パケットの詳細", |app, window, cx| {
         captured(app, window, cx);
@@ -565,7 +573,7 @@ fn outages() -> Vec<Outage> {
         (3, 7, None, "応答なし"),
         (2, 21, Some(2), "接続拒否"),
         (3, 55, Some(6), "応答なし"),
-        (1, 190, Some(1), "NICが切断"),
+        (1, 190, Some(1), "PCのNIC切断"),
     ]
     .into_iter()
     .enumerate()

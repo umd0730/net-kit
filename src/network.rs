@@ -40,7 +40,7 @@ pub struct ScanState {
     pub rounds: u32,
     /// 最後まで調べたか
     pub finished: bool,
-    open_only: bool,
+    pub open_only: bool,
     /// NIC から決めて入れた宛先。NIC を替えたら入れ直す
     subnet: String,
     /// 詳細を開いた行。宛先と、同じ宛先の中で何番目か（ポート番号か、応答した機器の順）
@@ -259,9 +259,9 @@ const PORTS: &[ui::Col] = &[
 const OWNERS: &[ui::Col] = &[
     ADDRESS,
     ui::col("機器名", 1.4, 128.),
-    ui::col("台帳との照合", 0.6, 112.),
+    ui::col("台帳との照合", 0.6, 120.),
     ui::col("MACアドレス", 0.6, 152.),
-    ui::col("メーカー", 2., 176.),
+    ui::col("メーカー", 2., 172.),
     ui::col("応答回数", 0.4, 88.).right(),
 ];
 const WATCHES: &[ui::Col] = &[
@@ -356,7 +356,7 @@ fn reply_text(reply: &Reply) -> String {
 fn compare(registered: Option<&String>, mac: &str, own: Option<&String>) -> ui::Cell {
     match registered {
         _ if own.is_some_and(|own| own == mac) => ui::toned("このPC", Tone::Muted),
-        _ if own.is_some() => ui::toned("このPCと違う機器", Tone::Bad),
+        _ if own.is_some() => ui::toned("このPC以外", Tone::Bad),
         None => ui::toned("台帳にない", Tone::Muted),
         Some(registered) if registered.is_empty() => ui::toned("MAC未登録", Tone::Muted),
         Some(registered) if registered == mac => "一致".into(),
@@ -670,25 +670,25 @@ impl NetKit {
                     })),
             )
             .child(
-                ui::control(
-                    "scan-export",
-                    if page == Page::Ports && open_only && !export.is_empty() {
-                        format!("絞り込んだ{}件をCSVに保存", ui::grouped(export.len()))
-                    } else {
-                        "CSVに保存".into()
-                    },
-                )
-                .disabled(export.is_empty())
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    let csv = std::iter::once(columns.iter().map(|c| c.name.to_owned()).collect())
-                        .chain(
-                            export
-                                .iter()
-                                .map(|row| row.iter().map(ToString::to_string).collect()),
-                        )
-                        .collect();
-                    view.save_csv(page, "調査結果.csv", csv, window, cx);
-                })),
+                ui::control("scan-export", "CSVに保存")
+                    .disabled(export.is_empty())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let csv =
+                            std::iter::once(columns.iter().map(|c| c.name.to_owned()).collect())
+                                .chain(
+                                    export
+                                        .iter()
+                                        .map(|row| row.iter().map(ToString::to_string).collect()),
+                                )
+                                .collect();
+                        // ボタンの幅を変えて表を動かさないよう、絞り込みは保存後に知らせる
+                        let part = if page == Page::Ports && open_only {
+                            "開いているポートだけを "
+                        } else {
+                            ""
+                        };
+                        view.save_part(page, "調査結果.csv", csv, part, window, cx);
+                    })),
             );
         let id = match page {
             Page::Ping => "ping-results",
@@ -1880,13 +1880,9 @@ impl NetKit {
                     .child(
                         ui::control("ip-load", "現在の設定を写す")
                             .disabled(current_config.is_none())
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if let Some(config) = &current_config {
-                                    app.fill_ip(config, None, window, cx);
-                                    // 写した値は手で変えたものではないので、NICを替えたら入れ直す
-                                    app.network.ip_base = Some(ip_form(config, None));
-                                }
-                            })),
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.load_current_ip(window, cx)),
+                            ),
                     ),
             )
             .child(ui::on_enter(register, cx, |app, window, cx| {
@@ -2076,12 +2072,23 @@ impl NetKit {
         }
     }
 
+    /// 選んでいるNICの現在の設定を欄に写す
+    fn load_current_ip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let nic = self
+            .nics
+            .iter()
+            .find(|n| Some(&n.guid) == self.nic.as_ref());
+        if let Some(config) = nic.and_then(|nic| nic.config.clone()) {
+            self.fill_ip(&config, None, window, cx);
+            // 写した値は手で変えたものではないので、NICを替えたら入れ直す
+            self.network.ip_base = Some(ip_form(&config, None));
+        }
+    }
+
     /// 適用前の確認を閉じる。開いていなければ、打ちかけの値を現在の設定に戻す
     pub fn reset_ip_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.network.ip_asking.take().is_none()
-            && let Some(base) = self.network.ip_base.clone()
-        {
-            self.change_ip_form(base, window, cx);
+        if self.network.ip_asking.take().is_none() {
+            self.load_current_ip(window, cx);
         }
     }
 

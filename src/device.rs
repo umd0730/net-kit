@@ -695,9 +695,22 @@ impl NetKit {
         window: &Window,
         cx: &Context<Self>,
     ) {
+        self.save_part(page, name, rows, "", window, cx);
+    }
+
+    /// part は、絞り込んだ一部だけを保存したことを知らせる言葉
+    pub fn save_part(
+        &self,
+        page: Page,
+        name: &'static str,
+        rows: Vec<Vec<String>>,
+        part: &'static str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
         self.save_file(page, name, window, cx, move |path| {
             std::fs::write(&path, csvio::write(&rows)?)?;
-            Ok(format!("{} に保存しました", path.display()))
+            Ok(format!("{part}{} に保存しました", path.display()))
         });
     }
 
