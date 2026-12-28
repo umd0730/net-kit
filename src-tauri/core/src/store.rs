@@ -3,6 +3,7 @@ use crate::ipconfig::IpConfig;
 use crate::{Error, Result, now_ms};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -26,7 +27,11 @@ CREATE INDEX outages_at ON outages(down_at);
 const KEEP_SAMPLES: i64 = 24 * 3_600_000;
 const KEEP_MINUTES: i64 = 90 * 24 * 3_600_000;
 
-pub struct Store(Mutex<Connection>);
+pub struct Store {
+    connection: Mutex<Connection>,
+    // 接続を閉じるまで別のプロセスから同じ保存先を開かせない。
+    _lock: Option<File>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Device {
@@ -130,12 +135,20 @@ impl Store {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        Self::init(Connection::open(path)?)
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
+        // ファイルは残す。ロックはプロセスの終了時にも OS が解放する。
+        lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => Error::new("db_busy", "同じ保存先を使用中です。もう一方の Net-Kit を閉じてください"),
+            TryLockError::Error(error) => error.into(),
+        })?;
+        Self::init(Connection::open(path)?, Some(lock))
     }
     pub fn memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, None)
     }
-    fn init(mut c: Connection) -> Result<Self> {
+    fn init(mut c: Connection, lock: Option<File>) -> Result<Self> {
         c.busy_timeout(std::time::Duration::from_secs(5))?;
         c.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
         c.execute_batch("PRAGMA synchronous=NORMAL;")?;
@@ -149,10 +162,10 @@ impl Store {
             t.pragma_update(None, "user_version", i as i64 + 1)?;
             t.commit()?;
         }
-        Ok(Self(Mutex::new(c)))
+        Ok(Self { connection: Mutex::new(c), _lock: lock })
     }
     fn db(&self) -> MutexGuard<'_, Connection> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.connection.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /* ---------- 台帳 ---------- */
@@ -353,6 +366,22 @@ mod tests {
         let s = Store::open(&path).unwrap();
         assert_eq!(s.watches().unwrap()[0], Watch { id, ..watch() });
     }
+    #[test]
+    fn refuses_a_second_open_and_releases_the_lock_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("net-kit.db");
+        let first = Store::open(&path).unwrap();
+        let id = first.save_watch(&watch()).unwrap();
+
+        let denied = Store::open(&dir.path().join(".").join("net-kit.db")).err().unwrap();
+        assert_eq!(denied.code, "db_busy");
+        assert!(Store::open(&dir.path().join("other").join("net-kit.db")).is_ok());
+
+        drop(first);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.watches().unwrap()[0].id, id);
+    }
+
     #[test]
     fn buckets_from_both_tables() {
         let s = Store::memory().unwrap();

@@ -7,6 +7,7 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, relative } from "node:path"
 import { config, design, detect, launch, options, root, screens, serve } from "./browser.mjs"
+import { isNative, nativeScreens, shootNative } from "./native.mjs"
 
 const LIMIT = 3 // 直して審査し直す回数。超えたら人が決める
 const work = join(design, ".review"), records = join(design, "review")
@@ -32,6 +33,7 @@ const reach = (queue) => { const seen = new Set(); while (queue.length) { const 
 const main = join(root, "src/main.tsx"), isApp = (f) => rel(f).startsWith("src/")
 /** 画面の部品を読み込んでいるファイル */
 const fileOf = (component) => { const m = [...read(main).matchAll(/import (?:(\w+),? ?)?(?:\{([^}]*)\} )?from "([^"]+)"/g)].find((m) => m[1] === component || m[2]?.split(",").some((n) => n.trim().split(" ").at(-1) === component)); return m && resolveFile(main, m[3]) }
+const hash = (list) => sha(list.map((f) => `${basename(f)}\n${plain(read(f))}`).sort().join("\n"))
 function fingerprint(component) {
   // 登録の行から追えなければ、入口からすべてを数える
   const seen = reach([fileOf(component) ?? main]), all = screens().map((s) => fileOf(s.component))
@@ -39,12 +41,12 @@ function fingerprint(component) {
   const frame = reach(importsOf(main).filter((f) => isApp(f) && !all.includes(f))).filter((f) => !seen.includes(f))
   const styles = readdirSync(join(design, "ui/styles")).map((f) => join(design, "ui/styles", f))
   const own = seen.filter(isApp), shared = [...new Set([...seen.filter((f) => !isApp(f)), ...styles, ...frame])]
-  const hash = (list) => sha(list.map((f) => `${basename(f)}\n${plain(read(f))}`).sort().join("\n"))
   return { own: hash(own), shared: hash(shared), files: own.sort() }
 }
 async function targets() {
   const { skip = {}, states = {} } = await config()
-  return screens().filter((s) => !skip[s.id]).map((s) => ({ ...s, ...fingerprint(s.component), states: states[s.id] ?? {} }))
+  const native = (await nativeScreens()).map((s) => ({ id: s.id, name: s.name, own: hash(s.own), shared: hash(s.shared), files: s.own, states: {} }))
+  return [...screens().map((s) => ({ ...s, ...fingerprint(s.component), states: states[s.id] ?? {} })), ...native].filter((s) => !skip[s.id])
 }
 const current = (t) => { const r = json(recordOf(t.id)); return r && r.own === t.own && r.shared === t.shared ? r : null }
 const bad = (r) => r.items.filter((i) => i.verdict === "不適合")
@@ -62,7 +64,24 @@ function judge(t) {
 }
 
 /* ---------- 撮影 ---------- */
-async function shoot(list) {
+async function shoot(all) {
+  const web = all.filter((t) => !isNative(t.id)), native = all.filter((t) => isNative(t.id))
+  return [...(web.length ? await shootWeb(web) : []), ...(native.length ? await shootWindows(native) : [])]
+}
+/** ネイティブ版は、撮る場面を src-gpui/src/review.rs に書く */
+async function shootWindows(list) {
+  const images = Object.fromEntries(list.map((t) => [t.id, {}])), dirOf = (id) => join(work, "shots", id)
+  for (const t of list) { rmSync(dirOf(t.id), { recursive: true, force: true }); mkdirSync(dirOf(t.id), { recursive: true }) }
+  await shootNative(list.map((t) => t.id), (id, name, save) => { const path = join(dirOf(id), `${name}.png`); save(path); images[id][`${name}.png`] = sha(readFileSync(path)) })
+  const problems = []
+  for (const t of list) {
+    const missing = ["明", "暗", "狭い"].filter((name) => !images[t.id][`${name}.png`])
+    if (missing.length) problems.push(`${t.id}  撮れなかった場面: ${missing.join("、")}`)
+    else save(join(dirOf(t.id), "manifest.json"), { own: t.own, shared: t.shared, images: images[t.id] })
+  }
+  return problems
+}
+async function shootWeb(list) {
   const { url, close } = await serve(), browser = await launch(), problems = []
   const warm = await browser.newPage(); await warm.goto(url, { waitUntil: "networkidle" }); await warm.close()
   for (const t of list) {
@@ -98,6 +117,7 @@ if (command === "shots") {
   const problems = await shoot(list), rest = []
   for (const t of list) {
     const old = json(recordOf(t.id)), shot = json(join(work, "shots", t.id, "manifest.json"))
+    if (!shot) continue
     // 共通の部品だけが変わり、画像が1画素も変わらなければ、前の審査を引き継ぐ
     if (!args.length && old && old.own === t.own && (old.accepted || !bad(old).length) && JSON.stringify(old.images) === JSON.stringify(shot.images)) { save(recordOf(t.id), { ...old, shared: t.shared }); console.log(`引き継ぎ  ${t.id}  見た目が変わっていない`) }
     else rest.push(t)
@@ -141,9 +161,9 @@ if (command === "record") {
         else if (notes.has(note)) errors.push(`「${name}」の note が、ほかの項目と同じ`)
         notes.add(note)
         // 根拠は、撮った画像か、実在するコードの行だけを認める
-        const code = String(i.evidence ?? "").match(/^((?:src|design)\/[^:]+):(\d+)$/)
+        const code = String(i.evidence ?? "").match(/^((?:src|src-gpui\/src|design)\/[^:]+):(\d+)$/)
         const real = shot.images[i.evidence] || (code && existsSync(join(root, code[1])) && read(join(root, code[1])).split("\n").length >= Number(code[2]))
-        if (!real) errors.push(`「${name}」の evidence は、画像の名前（${Object.keys(shot.images).join("、")}）か、コードの場所（src/…:行、design/ui/…:行）`)
+        if (!real) errors.push(`「${name}」の evidence は、画像の名前（${Object.keys(shot.images).join("、")}）か、コードの場所（src/…:行、src-gpui/src/…:行、design/ui/…:行）`)
       }
     }
     const next = a?.next ?? []

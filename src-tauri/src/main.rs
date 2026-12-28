@@ -39,9 +39,9 @@ fn main() {
                 Some(d) => d,
                 None => app.path().app_local_data_dir()?,
             };
-            // 前回、途中で終わったキャプチャの残りを消す
-            let _ = std::fs::remove_dir_all(dir.join("captures"));
             let store = Arc::new(Store::open(&dir.join("net-kit.db"))?);
+            // 保存先を確保してから、前回のキャプチャの残りを消す
+            let _ = std::fs::remove_dir_all(dir.join("captures"));
             let handle = app.handle().clone();
             let h = handle.clone();
             let monitor = tauri::async_runtime::block_on(async { Monitor::start(store.clone(), Arc::new(move |e| { let _ = h.emit("monitor", e); })) })?;
