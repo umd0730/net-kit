@@ -16,7 +16,7 @@ export function MacScreen() {
   const all = [...new Set(text.split(/[\n,、\t]/).map(toHalfWidth).filter(Boolean))], lines = all.slice(0, 1000).join("\n"), [error, setError] = useState<string | null>(null), [again, setAgain] = useState(0)
   useEffect(() => {
     let old = false
-    if (!lines) setRows([])
+    if (!lines) { setRows([]); setError(null) }
     else void call<Vendor[]>("vendors", { macs: lines.split("\n") }).then((r) => { if (!old) { setRows(r); setError(null) } }, (e) => { if (!old) setError(failure(e).message) })
     return () => { old = true }
   }, [lines, again])

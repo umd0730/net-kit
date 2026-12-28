@@ -522,7 +522,7 @@ export function Grid<T>(p: Props<T>) {
       {row && (
         <P.Root open={picker || !!problem || (focused && !editing && !!error)}>
           <P.Anchor asChild>
-            <div style={boxes.cursor ?? { visibility: "hidden" }} className={cn("absolute", pinned ? "z-cursor" : "z-cell", !editing && "pointer-events-none")}>
+            <div style={boxes.cursor ?? { opacity: 0 }} className={cn("absolute", pinned ? "z-cursor" : "z-cell", !editing && "pointer-events-none")}>
               <input
                 ref={input}
                 data-cursor data-idle={editing ? undefined : ""} data-opened={p.openKey != null && rowKey(row) === p.openKey ? "" : undefined}

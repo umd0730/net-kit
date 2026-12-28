@@ -21,6 +21,8 @@ export interface Capture { id: number; at: number; nic: string; status: CaptureS
 /** 画面を離れても続ける、取得の一覧 */
 export const captures = new Shared<{ list: Capture[]; current: number }>({ list: [], current: 0 })
 const patch = (id: number, p: Partial<Capture>) => captures.set({ ...captures.now, list: captures.now.list.map((c) => (c.id === id ? { ...c, ...p } : c)) })
+/** 閉じた取得結果を消すまでのタイマー */
+const closing = new Map<number, ReturnType<typeof setTimeout>>()
 async function poll(id: number) {
   try {
     const status = await call<CaptureStatus>("capture_status", { id })
@@ -153,7 +155,8 @@ export function CaptureScreen() {
     const rest = list.filter((c) => c.id !== id), gone = list.find((c) => c.id === id)!
     captures.set({ list: rest, current: current === id ? rest[0]?.id ?? 0 : current })
     // すぐには消さず、1分の間は戻せるようにする
-    setTimeout(() => { if (!captures.now.list.some((c) => c.id === id)) void call("capture_close", { id }) }, 60_000)
+    clearTimeout(closing.get(id))
+    closing.set(id, setTimeout(() => { if (!captures.now.list.some((c) => c.id === id)) void call("capture_close", { id }) }, 60_000))
     toast(gone.saved || !gone.status?.packets ? "取得結果を閉じました" : "保存していない取得結果を閉じました", did(() => void call<CaptureStatus>("capture_status", { id }).then(() => { captures.set({ list: [gone, ...captures.now.list], current: id }); void poll(id) }, () => toast("閉じてから1分を過ぎたため、取得結果は戻せません"))))
   }
   const back = () => { setSelected(null); document.querySelector<HTMLElement>("[data-packets]")?.focus() }

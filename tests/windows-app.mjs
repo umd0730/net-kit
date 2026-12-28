@@ -74,7 +74,7 @@ try {
     await open(page, "ports"); await target(page, ip)
     await page.getByLabel("TCPポート", { exact: true }).fill(String(port)); await page.keyboard.press("Enter")
     await press(page, "確認を開始")
-    await page.getByLabel("開いている", { exact: true }).waitFor()
+    await page.getByLabel("開いている", { exact: true }).first().waitFor()
   })
   await step(page, "ARPで探す", async () => {
     await open(page, "arp"); await target(page, nic.gateways[0], "調べる範囲"); await press(page, "探索を開始")
@@ -89,7 +89,7 @@ try {
     await press(page, "切断"); await page.getByText("通信を終えました").waitFor()
   })
   await step(page, "パケットを取得する", async () => {
-    await open(page, "capture"); await press(page, "取得を開始")
+    await open(page, "capture"); await page.getByRole("radio", { name: "ICMP" }).click(); await press(page, "取得を開始")
     for (let i = 0; i < 4; i++) { try { execFileSync("ping", ["-n", "1", "-S", ip, nic.gateways[0]]) } catch { /* 返事がなくても、送った分は取れる */ } }
     await page.getByRole("row", { name: /ICMP/ }).first().click()
     await page.getByRole("region", { name: "パケットの詳細" }).getByText("IPv4").first().waitFor()

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Download, Pause, Play, Plus, Trash2 } from "lucide-react"
 import { Button, IconButton } from "@ui/button"
 import { Timeline, useTimeView } from "@ui/chart/timeline"
@@ -57,7 +57,7 @@ function SettingsFields({ value, onChange }: { value: Settings; onChange: (v: Se
     </FieldGrid>
   )
 }
-function AddDialog({ first, onClose }: { first: string[]; onClose: () => void }) {
+function AddDialog({ first, did, onClose }: { first: string[]; did: ReturnType<typeof useActs>; onClose: () => void }) {
   const { nic, watches, setWatches, byIp } = useApp(), toast = useToast()
   const [targets, setTargets] = useState(first), [set, setSet] = usePersistentState<Settings>("monitor-new", FIRST), [busy, setBusy] = useState(false)
   const save = async () => {
@@ -67,8 +67,16 @@ function AddDialog({ first, onClose }: { first: string[]; onClose: () => void })
       const old = (ip: string) => watches.find(({ watch: w }) => w.host === ip && w.method === set.method && w.port === port && w.nic === nic!.guid)?.watch
       const fresh = ips.filter((ip) => !old(ip)), paused = ips.flatMap((ip) => { const w = old(ip); return w && !w.enabled ? [w] : [] }), kept = ips.length - fresh.length - paused.length
       const list = [...fresh.map((host): Watch => ({ id: 0, name: byIp.get(host)?.name ?? host, host, nic: nic!.guid, enabled: true, ...set, port })), ...paused.map((w) => ({ ...w, enabled: true }))]
-      if (list.length) setWatches(await call<WatchState[]>("monitor_save", { list }))
-      toast([fresh.length && `${fresh.length}件の監視を始めました`, paused.length && `停止中だった${paused.length}件を再開しました`, kept && `${kept}件はすでに監視中です`].filter(Boolean).join("。"))
+      const now = list.length ? await call<WatchState[]>("monitor_save", { list }) : watches, added = now.filter(({ watch: w }) => !watches.some((o) => o.watch.id === w.id)).map(({ watch }) => watch.id)
+      setWatches(now)
+      const undo = async () => {
+        try {
+          if (paused.length) setWatches(await call<WatchState[]>("monitor_save", { list: paused }))
+          if (added.length) setWatches(await call<WatchState[]>("monitor_remove", { ids: added }))
+        } catch (e) { toast(failure(e).message) }
+      }
+      const text = [fresh.length && `${fresh.length}件の監視を始めました`, paused.length && `停止中だった${paused.length}件を再開しました`, kept && `${kept}件はすでに監視中です`].filter(Boolean).join("。")
+      if (list.length) toast(text, did(() => void undo())); else toast(text)
       onClose()
     } catch (e) { toast(failure(e).message) }
     setBusy(false)
@@ -201,7 +209,7 @@ export function MonitorScreen() {
         <WatchPane key={open.watch.id} state={open} outages={near.list.filter((o) => o.watch === open.watch.id)} onClose={() => setOpen(null)} onSave={(w) => void change([w], w.enabled === open.watch.enabled ? `「${w.name}」の設定を保存しました` : w.enabled ? `「${w.name}」の監視を再開しました` : `「${w.name}」の監視を停止しました`)} onRemove={() => setRemoving(open.watch)}
           onStep={(d) => { const i = shown.indexOf(open); setOpen(shown[(i + d + shown.length) % shown.length]?.watch.id ?? null) }} />
       )}
-      {adding && <AddDialog first={adding} onClose={() => setAdding(null)} />}
+      {adding && <AddDialog first={adding} did={did} onClose={() => setAdding(null)} />}
       <Dialog open={!!removing} onOpenChange={() => setRemoving(null)} title="監視を削除" footer={<><Button onClick={() => setRemoving(null)}>キャンセル</Button><Button variant="danger" onClick={() => { void call<WatchState[]>("monitor_remove", { ids: [removing!.id] }).then(setWatches, (e) => toast(failure(e).message)); setOpen(null); setRemoving(null) }}><Trash2 aria-hidden />監視を削除</Button></>}>
         <p>「{removing?.name}」の監視を止め、応答時間の記録を削除します。元に戻せません。</p>
       </Dialog>
@@ -209,11 +217,15 @@ export function MonitorScreen() {
   )
 }
 
+/** 保存していない設定。別の監視へ移って戻っても、続きから直せる */
+const drafts = new Map<number, Watch>()
 function WatchPane({ state, outages, onClose, onStep, onSave, onRemove }: { state: WatchState; outages: Outage[]; onClose: () => void; onStep: (d: 1 | -1) => void; onSave: (w: Watch) => void; onRemove: () => void }) {
-  const w = state.watch, { nics } = useApp(), [draft, setDraft] = useState(w)
+  const w = state.watch, { nics } = useApp(), [draft, setDraft] = useState(drafts.get(w.id) ?? w)
   // 保存した設定を元に戻したときは、入力欄も合わせる
-  useEffect(() => setDraft(w), [w.name, w.method, w.port, w.intervalMs, w.timeoutMs, w.fails])
+  const saved = JSON.stringify([w.name, w.method, w.port, w.intervalMs, w.timeoutMs, w.fails]), last = useRef(saved)
+  useEffect(() => { if (last.current !== saved) { last.current = saved; setDraft(w) } }, [saved])
   const dirty = (["name", "method", "port", "intervalMs", "timeoutMs", "fails"] as const).some((k) => draft[k] !== w[k])
+  useEffect(() => { if (dirty) drafts.set(w.id, draft); else drafts.delete(w.id) }, [dirty, draft])
   return (
     <Inspector title={w.name} onClose={onClose} onStep={onStep}>
       <div className="flex flex-col gap-6 p-4">
