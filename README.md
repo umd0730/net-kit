@@ -1,78 +1,69 @@
-# business-ui
+# Net-Kit
 
-製造業の業務アプリに共通するデザインシステム。考え方、部品、見本、検査を1つにまとめ、どのアプリも同じ土台から始める。
+工場の設備導入、保全、ネットワーク調査に使う Windows 用のデスクトップアプリ。機器の管理台帳と、通信の調査に使う道具を1つにまとめている。インターネットにはつながず、データはすべてこのPCの中に保存する。
 
-React / TypeScript / Tailwind CSS v4 / shadcn/ui（Radix）
+## できること
 
-![稼働状況](design/screenshots/plc-status.png)
+| 画面 | 内容 |
+|---|---|
+| 管理台帳 | 機器名、IPアドレス、MACアドレス、メーカー、型式、設置場所、備考を設備ごとに管理。CSVの取り込みと保存 |
+| 常時監視 | 複数の機器を Ping か TCP で監視。応答時間のグラフ、通信断と復旧の時刻、CSVの保存 |
+| Ping | 範囲や複数の機器へ並行して送り、応答時間と成功率を表示 |
+| ARP探索 | つながっている機器のIPアドレスとMACアドレスを一覧にし、台帳へ登録 |
+| IP重複調査 | 同じIPアドレスに複数のMACアドレスから応答がないかを繰り返し確認 |
+| ポート確認 | 複数の機器、複数のTCPポートの開閉を確認 |
+| パケットキャプチャ | 通信をその場で取得し、IPアドレス、ポート、プロトコルで絞り込み。詳細の表示、PCAPの保存 |
+| 通信テスト | TCP接続、TCP待受、UDP で任意のデータを文字か HEX で送受信 |
+| MACアドレス検索 | 先頭6桁などからメーカーを推定（一覧はアプリに内蔵） |
+| IP設定 | NICごとに固定IPとDHCPを切り替え。設備ごとの設定の登録、変更前の設定の呼び出し |
+| ネットワーク情報 | NICのIP設定、リンク速度、通信量、エラー数 |
 
-## アプリを始める
+台帳で機器を選ぶと、そのまま Ping、ポート確認、キャプチャ、監視に渡せる。台帳に登録せず、各画面でIPアドレスを直接入れて使うこともできる。
 
-新しく作るときも、既存アプリの画面を作り直すときも同じ。
+## 使い始める
+
+1. インストーラー `Net-Kit_0.1.0_x64-setup.exe` を実行する（管理者の承認が要る）。画面の表示に使う WebView2 も同梱しているので、閉域のPCにも入れられる
+2. 左上で、調査に使うNICを選ぶ。以後の調査は、すべてこのNICから送る
+3. 「管理台帳」に機器を登録するか、使いたい調査を開く
+
+動作環境は 64 ビット版の Windows 10 / 11。
+
+### 管理者の承認が要る操作
+
+ふだんは通常の権限で動く。次のときだけ、Windows の承認画面が出る。
+
+- **IP設定の適用**: 適用のたびに承認する。適用に失敗したときは、変更前の設定に戻す
+- **Npcap を使わないキャプチャ**: 画面の案内から、管理者としてアプリを開き直す
+
+### Npcap（任意）
+
+キャプチャ用のドライバー [Npcap](https://npcap.com/) が入っていれば自動で使う。なくても動くが、次の違いがある。
+
+| | Npcap あり | Npcap なし |
+|---|---|---|
+| キャプチャ | ARP を含むすべてのフレーム | IPv4 だけ。管理者で開く必要がある |
+| IP重複調査 | 応答したすべてのMACアドレスを数える | 1回の問い合わせで1台の応答しか受け取れず、重複を見落とすことがある |
+
+無償版の Npcap は、5台までの利用に限られ、ほかのアプリへの同梱も認められていない。そのため Net-Kit には含めていない。6台以上で使うときは有償版が要る。条件は[ライセンス](https://github.com/nmap/npcap/blob/master/LICENSE)で確かめる。
+
+### データの保存場所
+
+`%LOCALAPPDATA%\jp.netkit.desktop\net-kit.db`（SQLite）。Windows の利用者ごとに分かれる。アプリを終了してからこのファイルを写せば、控えになる。
+
+1回ごとの応答時間は24時間、1分ごとの集計は90日で消える。通信断の記録は、監視を削除しても残る。
+
+## 開発
+
+Node.js 22 以降、Rust 1.90 以降、Windows では Visual Studio Build Tools（C++）が要る。
 
 ```bash
 npm install
-npm run new -- ../在庫管理   # 空のフォルダか、まだないフォルダを指定する
+npm run app        # アプリを起動する（Windows）
+npm run app:build  # インストーラーを作る（src-tauri/target/release/bundle/nsis）
+npm run dev        # 画面だけをブラウザーで開く。通信は見本の応答になる
+npm run check      # 型、ビルド、画面の検査
+npm run verify     # 検査と、画面の審査の記録を確かめる
+cd src-tauri && cargo test -p netkit-core  # 通信と保存の処理を試験する
 ```
 
-部品、見本、文書、検査、AIへの指示（`AGENTS.md`、`CLAUDE.md`）が入る。AIのフックとCIはリポジトリの一番上でだけ働くので、アプリのフォルダをそのままリポジトリにするか、AIをそのフォルダで開く。`src/` には空の画面が1つだけ入る。画面の構成と枠は、アプリごとに自由に決める。
-
-## 見る、確かめる
-
-```bash
-npm run catalog # 部品の見本を開く
-npm run dev     # 参考例のアプリを開く
-npm run check   # 型、ビルド、色と文言、部品の使用、AIスロップを調べる（Chrome か Edge を使う）
-```
-
-## AIに確認まで任せる
-
-Claude Code、Codex、Antigravity のどれで作っても、同じ関門を通る。
-
-```
-AIが画面を作る → 機械の検査 → 画面を撮る → 別のAIが審査 → 記録 → 完了
-                    └───── 不適合なら差し戻し（3回まで） ─────┘
-```
-
-| 関門 | 働く場所 | 備考 |
-|---|---|---|
-| 作業を終えるとき | `.claude/settings.json`、`.codex/hooks.json`、`.agents/hooks.json` | Codex は `/hooks`、Antigravity はフォルダーを信頼すると動く |
-| プッシュするとき | `design/githooks/pre-push` | `npm install` か `npm run dev` で入る。使うAIに関係なく動く |
-| CI | `.github/workflows/check.yml` | 手元の関門を通さずに送ったものも見つける |
-
-作業を終えるときの関門は、各AIの設定しだいで動かないことがある。プッシュとCIの関門が、それを補う。
-人が見るのは `design/review/` の記録と、`npm run verify` に出る「意図して自作した部分」「人が認めた不適合」。
-
-## 中身
-
-一番上には、ツールがそこに置くことを求めるファイルだけを置く。
-
-```
-AGENTS.md  CLAUDE.md          AIへの指示
-.claude  .codex  .agents      AIごとのフックと審査役
-.github                       CI
-package.json  index.html  …   npm、Vite、TypeScript、shadcn/ui の設定
-src/                          アプリの画面だけ（ここでは参考例）
-design/                       デザインシステム。部品、見本、文書、検査、審査の記録
-```
-
-| 場所 | 内容 |
-|---|---|
-| `design/ui` | 部品。画面からは `@ui/button` のように読み込む |
-| `design/ui/styles/tokens.css` | 色、余白、文字、寸法 |
-| `design/catalog` | 部品の見本。1ファイルが1つで、そのまま写して使える |
-| `design/DESIGN.md` | 考え方、構成の決め方、作り方 |
-| `design/COMPONENT_SPEC.md` | したいことから部品と見本を探す表 |
-| `design/ANDON_SPEC.md` | 現場に掲示する画面 |
-| `design/AUDIT_CHECKLIST.md` | 仕上げの確認 |
-| `design/REVIEW.md` | 審査役のAIが読む手順 |
-| `design/review.config.mjs`、`design/review` | 審査する状態の開き方と、審査の記録 |
-| `design/scripts`、`design/githooks` | 検査と、プッシュ前の関門 |
-| `src/apps/{plc,design,exec}` | 部品を組み合わせた参考例。データは架空。アプリには入らない |
-
-`design/starter`（新しいアプリの最初のファイル）と `design/screenshots` は、アプリには入らない。
-
-## 改良を戻す
-
-アプリで作った部品が2か所以上で使えそうなら、ここへ戻す。候補は `npm run check` が出す「意図して自作した部分」にある。
-アプリの `package.json` の `businessUi` に、分かれた時点のコミットが残る。その後の部品の変更は `git diff <コミット> -- design/ui` で調べ、必要なものを写す。
+設計は [docs/DESIGN.md](docs/DESIGN.md)、画面の作り方は [design/DESIGN.md](design/DESIGN.md) にある。

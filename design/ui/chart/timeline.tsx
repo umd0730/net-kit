@@ -25,7 +25,7 @@ export type TimeView = ReturnType<typeof useTimeView>
 
 /**
  * 時間軸で並べる行の土台。左に名前、右に集計、間に同じ時間軸の図を置く。
- * ドラッグで拡大、ダブルクリックで戻す。目盛りのドラッグと横スクロールで移動、Ctrl + ホイールで拡大縮小。
+ * ドラッグで拡大、ダブルクリックで戻す。目盛りのドラッグ、横スクロール、←→ で移動、Ctrl + ホイールで拡大縮小。
  */
 export function Timeline({ view, home, left, right, width, corner, rightHead, cursor, onCursor, children }: {
   view: TimeView
@@ -81,7 +81,8 @@ export function Timeline({ view, home, left, right, width, corner, rightHead, cu
   const cx = cursor === null ? null : x(cursor)
   return (
     <div
-      ref={root} className="relative"
+      ref={root} className="focus-inset relative" role="group" aria-label="時間軸" tabIndex={0}
+      onKeyDown={(e) => { const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (d) { e.preventDefault(); view.pan(d * view.span * (e.shiftKey ? 1 : 0.1)) } }}
       onPointerMove={(e) => { const p = at(e.clientX); onCursor(p >= 0 && p <= width ? x.invert(p) : null) }}
       onPointerLeave={() => onCursor(null)}
       onPointerDownCapture={() => { dragged.current = false }}

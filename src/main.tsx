@@ -1,54 +1,42 @@
 import "@ui/styles"
-import { Activity, BellRing, ChartColumn, Cpu, Cylinder, Factory, LayoutGrid, ListTree, Package, Ruler, Table2, Target, TrendingUp } from "lucide-react"
+import { Activity, BookOpen, Cable, Copy, Fingerprint, MessagesSquare, Radar, ScanSearch, Send, SlidersHorizontal, Unplug } from "lucide-react"
 import { StrictMode } from "react"
 import { createRoot } from "react-dom/client"
 import { Root } from "@ui/layout/root"
-import { Shell, type AppDef } from "@ui/layout/shell"
-import { catalog } from "../design/catalog/app"
-import { CylinderPage } from "./apps/design/cylinder-page"
-import { PartsPage } from "./apps/design/parts-page"
-import { DesignProvider, useDesign } from "./apps/design/store"
-import { projects } from "./apps/exec/data"
-import { ProjectsPage } from "./apps/exec/projects-page"
-import { ResultsPage } from "./apps/exec/results-page"
-import { PlcAndonPage } from "./apps/plc/andon-page"
-import { PlcCallPage } from "./apps/plc/call-page"
-import { initialMachines } from "./apps/plc/data"
-import { PlcProgressPage } from "./apps/plc/progress-page"
-import { PlcStatusPage } from "./apps/plc/status-page"
-import { PlcTagsPage } from "./apps/plc/tags-page"
+import { ErrorMessage } from "@ui/message"
+import { Frame, type Screen } from "./frame"
+import { call, failure, type Ledger } from "./lib/api"
+import { AppProvider } from "./lib/store"
+import { ArpScreen, DuplicateScreen } from "./screens/arp"
+import { CaptureScreen } from "./screens/capture"
+import { CommScreen } from "./screens/comm"
+import { IpScreen } from "./screens/ip"
+import { LedgerScreen } from "./screens/ledger"
+import { MacScreen } from "./screens/mac"
+import { MonitorScreen } from "./screens/monitor"
+import { NicScreen } from "./screens/nic"
+import { PingScreen } from "./screens/ping"
+import { PortsScreen } from "./screens/ports"
 
-const apps: AppDef[] = [
-  { id: "plc", name: "PLCデータ取得", icon: <Cpu aria-hidden />, pages: [
-    { id: "plc-status", name: "稼働状況", icon: <Activity aria-hidden />, component: PlcStatusPage },
-    { id: "plc-tags", name: "取得項目", icon: <ListTree aria-hidden />, component: PlcTagsPage },
-    { id: "plc-andon", name: "設備アンドン", icon: <LayoutGrid aria-hidden />, component: PlcAndonPage, field: true },
-    { id: "plc-progress", name: "生産進捗", icon: <Target aria-hidden />, component: PlcProgressPage, field: true },
-    { id: "plc-call", name: "呼び出し", icon: <BellRing aria-hidden />, component: PlcCallPage, field: true },
-  ] },
-  { id: "design", name: "設備設計支援", icon: <Ruler aria-hidden />, pages: [
-    { id: "design-cylinder", name: "シリンダ選定", icon: <Cylinder aria-hidden />, component: CylinderPage },
-    { id: "design-parts", name: "部品表", icon: <Package aria-hidden />, component: PartsPage },
-  ] },
-  { id: "exec", name: "経営ダッシュボード", icon: <TrendingUp aria-hidden />, pages: [
-    { id: "exec-results", name: "業績", icon: <ChartColumn aria-hidden />, component: ResultsPage },
-    { id: "exec-projects", name: "案件別採算", icon: <Table2 aria-hidden />, component: ProjectsPage },
-  ] },
-  catalog,
+// 検査と審査は、ここに並べた画面を開く。1画面を1行で書く
+const screens: Screen[] = [
+  { id: "ledger", name: "管理台帳", component: LedgerScreen, group: "台帳", icon: <BookOpen aria-hidden /> },
+  { id: "monitor", name: "常時監視", component: MonitorScreen, group: "台帳", icon: <Activity aria-hidden /> },
+  { id: "ping", name: "Ping", component: PingScreen, group: "調査", icon: <Send aria-hidden /> },
+  { id: "arp", name: "ARP探索", component: ArpScreen, group: "調査", icon: <Radar aria-hidden /> },
+  { id: "duplicate", name: "IP重複調査", component: DuplicateScreen, group: "調査", icon: <Copy aria-hidden /> },
+  { id: "ports", name: "ポート確認", component: PortsScreen, group: "調査", icon: <Unplug aria-hidden /> },
+  { id: "capture", name: "パケットキャプチャ", component: CaptureScreen, group: "調査", icon: <ScanSearch aria-hidden /> },
+  { id: "comm", name: "通信テスト", component: CommScreen, group: "調査", icon: <MessagesSquare aria-hidden /> },
+  { id: "mac", name: "MACアドレス検索", component: MacScreen, group: "調査", icon: <Fingerprint aria-hidden /> },
+  { id: "ip", name: "IP設定", component: IpScreen, group: "このPC", icon: <SlidersHorizontal aria-hidden /> },
+  { id: "nic", name: "ネットワーク情報", component: NicScreen, group: "このPC", icon: <Cable aria-hidden /> },
 ]
 
-function App() {
-  const { parts } = useDesign()
-  const records = [
-    ...initialMachines.map((m) => ({ hash: `plc-status.${m.id}`, name: m.name, kind: "設備", icon: <Factory aria-hidden />, keywords: `${m.short} ${m.address}` })),
-    ...projects.map((p) => ({ hash: `exec-projects.${p.id}`, name: p.name, kind: "案件", icon: <TrendingUp aria-hidden />, keywords: `${p.id} ${p.customer} ${p.owner}` })),
-    ...parts.map((p) => ({ hash: `design-parts.${p.drawing}`, name: `${p.name} ${p.drawing}`, kind: "部品", icon: <Package aria-hidden />, keywords: `${p.model} ${p.supplier}` })),
-  ]
-  return <Shell apps={apps} records={records} />
-}
-
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <Root><DesignProvider><App /></DesignProvider></Root>
-  </StrictMode>,
+const root = createRoot(document.getElementById("root")!)
+// 台帳を読み込んでから始める。読めないまま始めると、空の台帳で上書きする恐れがある
+const start = () => call<Ledger>("ledger_load").then(
+  (first) => root.render(<StrictMode><Root><AppProvider first={first}><Frame screens={screens} /></AppProvider></Root></StrictMode>),
+  (e) => root.render(<ErrorMessage onRetry={() => void start()}>台帳の読み込みに失敗しました。{failure(e).message}</ErrorMessage>),
 )
+void start()

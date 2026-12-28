@@ -1,5 +1,5 @@
 {
-  "name": "business-ui",
+  "name": "net-kit",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -7,6 +7,8 @@
     "predev": "node design/scripts/setup-hooks.mjs",
     "dev": "vite",
     "catalog": "vite --open /design/catalog/index.html",
+    "app": "tauri dev",
+    "app:build": "tauri build",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "audit:ui": "node design/scripts/audit-ui.mjs",
@@ -17,12 +19,12 @@
     "review:check": "node design/scripts/review.mjs check",
     "review:accept": "node design/scripts/review.mjs accept",
     "verify": "npm run check && npm run review:check",
-    "prepare": "node design/scripts/setup-hooks.mjs",
-    "new": "node design/scripts/new-app.mjs"
+    "prepare": "node design/scripts/setup-hooks.mjs"
   },
   "dependencies": {
     "@fontsource/biz-udpgothic": "^6.0.0",
     "@fontsource/inter": "^6.0.0",
+    "@tauri-apps/api": "^2.13.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^1.96.0",
@@ -33,6 +35,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
@@ -41,5 +44,6 @@
     "tailwindcss": "^4.3.5",
     "typescript": "^7.1.2",
     "vite": "^8.4.6"
-  }
+  },
+  "businessUi": "3f90cdf"
 }
