@@ -6,8 +6,7 @@
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, relative } from "node:path"
-import { config, design, detect, launch, options, root, screens, serve } from "./browser.mjs"
-import { isNative, nativeScreens, shootNative } from "./native.mjs"
+import { capture, design, root, screens } from "./screens.mjs"
 
 const LIMIT = 3 // 直して審査し直す回数。超えたら人が決める
 const work = join(design, ".review"), records = join(design, "review")
@@ -22,40 +21,15 @@ const recordOf = (id) => join(records, `${id}.json`)
 const items = [...read(join(design, "AUDIT_CHECKLIST.md")).matchAll(/^\d+\. \*\*(.+?)\*\* (.+)$/gm)].map(([, name, text]) => ({ name, text }))
 
 /* ---------- 画面とコードの対応 ---------- */
-const resolveFile = (from, spec) => {
-  const base = spec.startsWith("@ui/") ? join(design, "ui", spec.slice(4)) : spec.startsWith("@/") ? join(root, "src", spec.slice(2)) : spec.startsWith(".") ? join(dirname(from), spec) : null
-  return base && ["", ".tsx", ".ts", "/index.ts", "/index.tsx"].map((x) => base + x).find((p) => /\.(?:tsx?|css)$/.test(p) && existsSync(p))
-}
-const importsOf = (file) => [...read(file).matchAll(/(?:from|import) "([^"]+)"/g)].map((m) => resolveFile(file, m[1])).filter(Boolean)
-/** 置き場所、読み込み先、コメントは見た目と動きを変えないので、指紋に入れない */
-const plain = (s) => s.replace(/((?:from|import) )"[^"]+"/g, "$1").replace(/(?<![\w"'./])\/\*[\s\S]*?\*\//g, "").replace(/(^|\s)\/\/.*$/gm, "$1").split("\n").map((l) => l.trimEnd()).filter(Boolean).join("\n")
-const reach = (queue) => { const seen = new Set(); while (queue.length) { const f = queue.pop(); if (f && !seen.has(f)) { seen.add(f); queue.push(...importsOf(f)) } } return [...seen] }
-const main = join(root, "src/main.tsx"), isApp = (f) => rel(f).startsWith("src/")
-/** 画面の部品を読み込んでいるファイル */
-const fileOf = (component) => { const m = [...read(main).matchAll(/import (?:(\w+),? ?)?(?:\{([^}]*)\} )?from "([^"]+)"/g)].find((m) => m[1] === component || m[2]?.split(",").some((n) => n.trim().split(" ").at(-1) === component)); return m && resolveFile(main, m[3]) }
+/** コメントは見た目と動きを変えないので、指紋に入れない */
+const plain = (s) => s.replace(/(^|\s)\/\/.*$/gm, "$1").split("\n").map((l) => l.trimEnd()).filter(Boolean).join("\n")
 const hash = (list) => sha(list.map((f) => `${basename(f)}\n${plain(read(f))}`).sort().join("\n"))
-function fingerprint(component) {
-  // 登録の行から追えなければ、入口からすべてを数える
-  const seen = reach([fileOf(component) ?? main]), all = screens().map((s) => fileOf(s.component))
-  // ナビなど、画面の外側で全画面に出るもの。変われば撮り直すが、画面を1つ足しただけでは数えない
-  const frame = reach(importsOf(main).filter((f) => isApp(f) && !all.includes(f))).filter((f) => !seen.includes(f))
-  const styles = readdirSync(join(design, "ui/styles")).map((f) => join(design, "ui/styles", f))
-  const own = seen.filter(isApp), shared = [...new Set([...seen.filter((f) => !isApp(f)), ...styles, ...frame])]
-  return { own: hash(own), shared: hash(shared), files: own.sort() }
-}
-async function targets() {
-  const { skip = {}, states = {} } = await config()
-  const native = (await nativeScreens()).map((s) => ({ id: s.id, name: s.name, own: hash(s.own), shared: hash(s.shared), files: s.own, states: {} }))
-  return [...screens().map((s) => ({ ...s, ...fingerprint(s.component), states: states[s.id] ?? {} })), ...native].filter((s) => !skip[s.id])
-}
+const targets = () => screens().map((s) => ({ id: s.id, name: s.name, own: hash(s.own), shared: hash(s.shared), files: s.own }))
 const current = (t) => { const r = json(recordOf(t.id)); return r && r.own === t.own && r.shared === t.shared ? r : null }
 const bad = (r) => r.items.filter((i) => i.verdict === "不適合")
 
 /** 記録の状態を1画面ずつ返す */
 function judge(t) {
-  // 開く面があるのに、開いた状態を撮っていなければ、中を誰も見ていないことになる
-  const layers = t.files.some((f) => /<(?:Dialog|Popover|Inspector)\b/.test(read(f)))
-  if (layers && !Object.keys(t.states).length) return { ok: false, why: "開く面（Dialog、Popover、Inspector）があるのに、design/review.config.mjs の states に開き方がない" }
   const r = current(t)
   if (!r) return { ok: false, why: existsSync(recordOf(t.id)) ? "記録の後にコードが変わった" : "まだ審査していない" }
   if (r.accepted) return { ok: true }
@@ -64,15 +38,10 @@ function judge(t) {
 }
 
 /* ---------- 撮影 ---------- */
-async function shoot(all) {
-  const web = all.filter((t) => !isNative(t.id)), native = all.filter((t) => isNative(t.id))
-  return [...(web.length ? await shootWeb(web) : []), ...(native.length ? await shootWindows(native) : [])]
-}
-/** ネイティブ版は、撮る場面を src-gpui/src/review.rs に書く */
-async function shootWindows(list) {
+async function shoot(list) {
   const images = Object.fromEntries(list.map((t) => [t.id, {}])), dirOf = (id) => join(work, "shots", id)
   for (const t of list) { rmSync(dirOf(t.id), { recursive: true, force: true }); mkdirSync(dirOf(t.id), { recursive: true }) }
-  await shootNative(list.map((t) => t.id), (id, name, save) => { const path = join(dirOf(id), `${name}.png`); save(path); images[id][`${name}.png`] = sha(readFileSync(path)) })
+  await capture(list.map((t) => t.id), (id, name, save) => { const path = join(dirOf(id), `${name}.png`); save(path); images[id][`${name}.png`] = sha(readFileSync(path)) })
   const problems = []
   for (const t of list) {
     const missing = ["明", "暗", "狭い"].filter((name) => !images[t.id][`${name}.png`])
@@ -81,38 +50,13 @@ async function shootWindows(list) {
   }
   return problems
 }
-async function shootWeb(list) {
-  const { url, close } = await serve(), browser = await launch(), problems = []
-  const warm = await browser.newPage(); await warm.goto(url, { waitUntil: "networkidle" }); await warm.close()
-  for (const t of list) {
-    const dir = join(work, "shots", t.id), images = {}
-    rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { recursive: true })
-    const take = async (name, { colorScheme = "light", width = 1536, open } = {}) => {
-      const context = await browser.newContext({ viewport: { width, height: 864 }, locale: "ja-JP", timezoneId: "Asia/Tokyo", colorScheme, reducedMotion: "reduce" })
-      const page = await context.newPage()
-      // 時刻を止め、同じコードなら同じ画像になるようにする
-      await page.clock.setFixedTime(new Date("2027-01-22T10:00:00+09:00"))
-      await page.goto(`${url}#${t.id}`, { waitUntil: "load" }); await page.evaluate(() => document.fonts.ready); await page.waitForTimeout(900)
-      try { if (open) { await open(page); await page.waitForTimeout(500) } } catch (e) { problems.push(`${t.id}  「${name}」を開けない: ${e.message.split("\n")[0]}`) }
-      const image = await page.screenshot({ path: join(dir, `${name}.png`), caret: "hide" })
-      images[`${name}.png`] = sha(image)
-      if (open) for (const f of (await page.evaluate(detect, options)).found) problems.push(`${t.id}（${name}）  ${f.rule}: ${f.message}  ${f.where}`)
-      await context.close()
-    }
-    await take("明"); await take("暗", { colorScheme: "dark" }); await take("狭い", { width: 960 })
-    for (const [name, open] of Object.entries(t.states)) await take(name, { open })
-    save(join(dir, "manifest.json"), { own: t.own, shared: t.shared, images })
-  }
-  await browser.close(); await close()
-  return problems
-}
 
 const [command = "shots", ...args] = process.argv.slice(2)
 if (!["shots", "record", "check", "accept"].includes(command)) { console.log(`NG  知らない命令: ${command}。画面を選んで撮るときは npm run review -- shots 画面のid`); process.exit(1) }
 if (!items.length) { console.log("NG  design/AUDIT_CHECKLIST.md に審査の項目が見つからない"); process.exit(1) }
 
 if (command === "shots") {
-  const all = await targets(), list = args.length ? all.filter((t) => args.includes(t.id)) : all.filter((t) => !current(t) || (bad(current(t)).length && !current(t).accepted))
+  const all = targets(), list = args.length ? all.filter((t) => args.includes(t.id)) : all.filter((t) => !current(t) || (bad(current(t)).length && !current(t).accepted))
   if (!list.length) { console.log("審査が要る画面はない"); process.exit(0) }
   const problems = await shoot(list), rest = []
   for (const t of list) {
@@ -137,7 +81,7 @@ ${rest.map((t) => `  ${t.id}（${t.name}） 画像 design/.review/shots/${t.id}/
 }
 
 if (command === "record") {
-  const dir = join(work, "answers"), all = await targets()
+  const dir = join(work, "answers"), all = targets()
   const answers = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".json")) : []
   if (!answers.length) { console.log("NG  design/.review/answers に回答がない"); process.exit(1) }
   let failures = 0
@@ -161,9 +105,9 @@ if (command === "record") {
         else if (notes.has(note)) errors.push(`「${name}」の note が、ほかの項目と同じ`)
         notes.add(note)
         // 根拠は、撮った画像か、実在するコードの行だけを認める
-        const code = String(i.evidence ?? "").match(/^((?:src|src-gpui\/src|design)\/[^:]+):(\d+)$/)
+        const code = String(i.evidence ?? "").match(/^((?:src|core\/src|design)\/[^:]+):(\d+)$/)
         const real = shot.images[i.evidence] || (code && existsSync(join(root, code[1])) && read(join(root, code[1])).split("\n").length >= Number(code[2]))
-        if (!real) errors.push(`「${name}」の evidence は、画像の名前（${Object.keys(shot.images).join("、")}）か、コードの場所（src/…:行、src-gpui/src/…:行、design/ui/…:行）`)
+        if (!real) errors.push(`「${name}」の evidence は、画像の名前（${Object.keys(shot.images).join("、")}）か、コードの場所（src/…:行）`)
       }
     }
     const next = a?.next ?? []
@@ -181,7 +125,7 @@ if (command === "record") {
 }
 
 if (command === "check") {
-  const all = await targets(), results = all.map((t) => ({ t, ...judge(t) })), ng = results.filter((r) => !r.ok)
+  const all = targets(), results = all.map((t) => ({ t, ...judge(t) })), ng = results.filter((r) => !r.ok)
   for (const r of ng) console.log(`NG  ${r.t.id}  ${r.why}`)
   for (const f of existsSync(records) ? readdirSync(records) : []) if (!all.some((t) => `${t.id}.json` === f)) { ng.push({}); console.log(`NG  design/review/${f}  画面がなくなった記録。消す`) }
   for (const { t } of results) { const r = current(t); if (r?.accepted) console.log(`人が認めた不適合: ${t.id}  ${r.accepted}`) }
@@ -195,7 +139,7 @@ if (command === "check") {
 }
 
 if (command === "accept") {
-  const [id, ...reason] = args, t = (await targets()).find((x) => x.id === id)
+  const [id, ...reason] = args, t = (targets()).find((x) => x.id === id)
   if (!t || !reason.length) { console.log("使い方: npm run review:accept -- 画面のid 理由"); process.exit(1) }
   const old = current(t) ?? { reviewer: "", round: 0, own: t.own, shared: t.shared, images: {}, items: [] }
   save(recordOf(id), { ...old, accepted: reason.join(" ") })

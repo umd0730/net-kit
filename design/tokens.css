@@ -1,0 +1,56 @@
+/*
+ * 色と寸法の定義。画面で使ってよい値はこのファイルにあるものだけ。
+ * 色は light-dark(明, 暗) で1か所に定義する。build.rs が読み取り、src/tokens.rs の定数にする。
+ * 変更したら npm run audit でコントラスト比を確認する。
+ */
+:root {
+  /* ---------- 色：面。無彩色。わずかに暖かくして、長時間見ても冷たく感じないようにする ---------- */
+  --color-bg: light-dark(oklch(0.97 0.002 90), oklch(0.16 0.002 90)); /* 外枠、ナビ */
+  --color-surface: light-dark(oklch(1 0 0), oklch(0.195 0.002 90)); /* 作業領域 */
+  --color-raised: light-dark(oklch(1 0 0), oklch(0.245 0.003 90)); /* メニュー、ダイアログ */
+  --color-hover: light-dark(oklch(0.955 0.002 90), oklch(0.265 0.003 90)); /* ホバー */
+  --color-selected: light-dark(oklch(0.95 0.025 250), oklch(0.29 0.045 250)); /* 選択中の行、今いる画面 */
+  --color-scrim: light-dark(oklch(0.2 0.002 90 / 0.24), oklch(0.08 0.002 90 / 0.6)); /* モーダルの背後 */
+
+  /* ---------- 色：線 ---------- */
+  --color-border: light-dark(oklch(0.925 0.002 90), oklch(0.285 0.003 90)); /* 罫線、領域の境界 */
+  --color-border-control: light-dark(oklch(0.62 0.004 90), oklch(0.58 0.004 90)); /* 入力欄の枠。背景と3:1以上 */
+
+  /* ---------- 色：文字 ---------- */
+  --color-text: light-dark(oklch(0.22 0.003 90), oklch(0.945 0.002 90));
+  --color-text-muted: light-dark(oklch(0.48 0.004 90), oklch(0.73 0.004 90)); /* 見出し、単位、補足 */
+
+  /* ---------- 色：主ボタン。無彩色の一番濃い色を使い、色は状態のために空けておく ---------- */
+  --color-primary: light-dark(oklch(0.24 0.003 90), oklch(0.94 0.002 90));
+  --color-primary-hover: light-dark(oklch(0.34 0.004 90), oklch(1 0 0));
+  --color-primary-active: light-dark(oklch(0.16 0.002 90), oklch(0.84 0.002 90));
+  --color-on-primary: light-dark(oklch(1 0 0), oklch(0.2 0.002 90));
+
+  /* ---------- 色：今いる場所。選択、フォーカス ---------- */
+  --color-brand: light-dark(oklch(0.5 0.155 254), oklch(0.74 0.13 250));
+
+  /* ---------- 色：状態。必ず形か文字を併用する ---------- */
+  --color-danger: light-dark(oklch(0.52 0.19 27), oklch(0.77 0.125 27)); /* 通信断、失敗、入力エラー */
+  --color-warning: light-dark(oklch(0.49 0.1 65), oklch(0.82 0.115 80)); /* 注意 */
+
+  /* ---------- 文字 ---------- */
+  --text-body: 0.875rem; /* 14px 本文、表、操作部品 */
+  --text-heading: 1rem; /* 16px 画面名、領域の見出し */
+
+  /* ---------- 余白。この5段階だけ ---------- */
+  --spacing-1: 0.25rem; /* 4px  アイコンと文字、項目名と入力欄 */
+  --spacing-2: 0.5rem; /* 8px  部品どうし、セル内 */
+  --spacing-3: 0.75rem; /* 12px ボタンの左右 */
+  --spacing-4: 1rem; /* 16px 入力項目どうし、ペインの内側 */
+  --spacing-6: 1.5rem; /* 24px 領域の間、画面の外周 */
+
+  /* ---------- 寸法。余白には使わない ---------- */
+  --height-control: 2rem; /* 32px ボタン、入力欄 */
+  --height-row: 2.25rem; /* 36px 表の行 */
+  --height-bar: 3rem; /* 48px 画面の見出しの帯 */
+  --width-nav: 14rem; /* 224px 左の一覧 */
+  --width-pane: 20rem; /* 320px 右の詳細 */
+  --width-field-sm: 7.5rem; /* 120px 数値、日付 */
+  --width-field-md: 12.5rem; /* 200px 名称、選択 */
+  --width-field-lg: 20rem; /* 320px 宛先、長い名称 */
+}

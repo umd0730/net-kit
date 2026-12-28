@@ -1,4 +1,4 @@
-// npm install、npm run dev、AIが作業を終えるときに動く。後から git init しても入る。プッシュの前に npm run verify を通す設定を、このリポジトリに入れる
+// npm run setup と、AIが作業を終えるときに動く。プッシュの前に npm run verify を通す設定を、このリポジトリに入れる
 import { execFileSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { resolve } from "node:path"

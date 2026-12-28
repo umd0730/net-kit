@@ -8,20 +8,22 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run audit:slop -- --self-test
-      - run: npm run verify
-      # デザインシステム側だけで動く。ここから作ったアプリも検査に通ることを確かめる
-      - if: hashFiles('design/starter/main.tsx') != ''
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: check-${{ hashFiles('Cargo.lock') }}
+      - name: 画面の組み立てに要るライブラリを入れる
         run: |
-          npm run new -- "$RUNNER_TEMP/new-app"
-          cd "$RUNNER_TEMP/new-app"
-          npm ci
-          npm run verify
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libvulkan-dev
+      - run: rustup update stable --no-self-update
+      - run: npm run audit -- --self-test
+      - run: npm run verify

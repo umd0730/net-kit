@@ -1,0 +1,3 @@
+# 閉域のPCでもそのまま動くよう、Visual C++ のランタイムを実行ファイルに含める
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

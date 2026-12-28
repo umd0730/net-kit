@@ -13,7 +13,7 @@
 | IP重複調査 | 同じIPアドレスに複数のMACアドレスから応答がないかを繰り返し確認 |
 | ポート確認 | 複数の機器、複数のTCPポートの開閉を確認 |
 | パケットキャプチャ | 通信をその場で取得し、IPアドレス、ポート、プロトコルで絞り込み。詳細の表示、PCAPの保存 |
-| 通信テスト | TCP接続、TCP待受、UDP で任意のデータを文字か HEX で送受信 |
+| 通信テスト | TCP接続、TCP待受、UDP で任意のデータを文字か16進数で送受信 |
 | MACアドレス検索 | 先頭6桁などからメーカーを推定（一覧はアプリに内蔵） |
 | IP設定 | NICごとに固定IPとDHCPを切り替え。設備ごとの設定の登録、変更前の設定の呼び出し |
 | ネットワーク情報 | NICのIP設定、リンク速度、通信量、エラー数 |
@@ -22,7 +22,7 @@
 
 ## 使い始める
 
-1. インストーラー `Net-Kit_0.1.0_x64-setup.exe` を実行する（管理者の承認が要る）。画面の表示に使う WebView2 も同梱しているので、閉域のPCにも入れられる
+1. インストーラー `Net-Kit_0.2.0_x64-setup.exe` を実行する（管理者の承認が要る）。ほかに入れるものはなく、閉域のPCでもそのまま使える。0.1.0 が入っているPCでは、上から入れると置き換わり、台帳などのデータは引き継がれる
 2. 左上で、調査に使うNICを選ぶ。以後の調査は、すべてこのNICから送る
 3. 「管理台帳」に機器を登録するか、使いたい調査を開く
 
@@ -54,20 +54,18 @@
 
 ## 開発
 
-Node.js 22 以降、Rust 1.90 以降、Windows では Visual Studio Build Tools（C++）が要る。
+Rust 1.95 以降が要る。`npm run` の検査には Node.js 22 以降が要る（追加のパッケージはない）。
+
+- Windows: Visual Studio Build Tools（C++）。インストーラーを作るには [NSIS](https://nsis.sourceforge.io/) 3
+- Linux（画面を作るとき）: X11、XKB、Fontconfig、Vulkan の開発用ライブラリ（一覧は `.github/workflows/check.yml`）。画面の撮影には Xvfb、ImageMagick、日本語フォントも要る。NICの調査と設定は Windows だけで動く
 
 ```bash
-npm install
-npm run app        # アプリを起動する（Windows）
-npm run app:build  # インストーラーを作る（src-tauri/target/release/bundle/nsis）
-npm run dev        # 画面だけをブラウザーで開く。通信は見本の応答になる
-npm run check      # 型、ビルド、画面の検査
-npm run verify     # 検査と、画面の審査の記録を確かめる
-cd src-tauri && cargo test -p netkit-core  # 通信と保存の処理を試験する
+cargo run                               # アプリを起動する
+cargo run -- --data-dir ./test-data     # 別の場所にデータを保存して試す
+pwsh installer/build.ps1                # インストーラーを作る（Windows）
+npm run check                           # 文言と色の検査、試験
+npm run review                          # 画面を見本のデータで開いて撮る（Linux）
+npm run verify                          # 検査と、画面の審査の記録を確かめる
 ```
 
 設計は [docs/DESIGN.md](docs/DESIGN.md)、画面の作り方は [design/DESIGN.md](design/DESIGN.md) にある。
-
-### GPUI 版
-
-ネイティブ画面の起動と `main` との速度比較は [GPUI 版の開発手順](src-gpui/README.md) を参照。
